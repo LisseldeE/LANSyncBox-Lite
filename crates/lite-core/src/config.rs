@@ -441,6 +441,11 @@ impl ConfigPaths {
     pub fn state_db(&self, item_id: &str) -> PathBuf {
         self.state_dir.join(format!("{item_id}.db"))
     }
+
+    /// 更新缓存目录：配置目录下的 `updates/`。
+    pub fn updates_dir(&self) -> PathBuf {
+        self.root.join("updates")
+    }
 }
 
 #[cfg(test)]

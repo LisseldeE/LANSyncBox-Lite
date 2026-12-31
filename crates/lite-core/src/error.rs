@@ -36,6 +36,9 @@ pub enum Error {
 
     #[error("文件系统错误: {0}")]
     Filesystem(String),
+
+    #[error("更新错误: {0}")]
+    Update(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

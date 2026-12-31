@@ -19,6 +19,7 @@ pub mod reconcile;
 pub mod state;
 pub mod sync_service;
 pub mod transport;
+pub mod update;
 
 pub use error::{Error, Result};
 

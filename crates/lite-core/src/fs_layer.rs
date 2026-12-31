@@ -69,7 +69,6 @@ pub struct FileMeta {
 pub struct HashedFile {
     pub meta: FileMeta,
     pub hash: String,
-    pub file_id: String,
 }
 
 /// 递归扫描目录，跳过临时文件和符号链接；结果按相对路径排序。
@@ -253,11 +252,9 @@ pub fn wait_and_hash(
                 let hash = hash_file(abs_path)?;
                 let third = snapshot_meta(abs_path, rel_path)?;
                 if third.size == first.size && (third.mtime - first.mtime).abs() < f64::EPSILON {
-                    let file_id = hash.clone();
                     return Ok(HashedFile {
                         meta: third,
                         hash,
-                        file_id,
                     });
                 }
             }
@@ -282,7 +279,7 @@ fn snapshot_meta(abs_path: &Path, rel_path: &str) -> Result<FileMeta> {
     })
 }
 
-fn mtime_secs(meta: &fs::Metadata) -> f64 {
+pub(crate) fn mtime_secs(meta: &fs::Metadata) -> f64 {
     meta.modified()
         .ok()
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
@@ -356,7 +353,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(hashed.hash, expected);
-        assert_eq!(hashed.file_id, expected);
         assert_eq!(hashed.meta.size, 13);
     }
 }

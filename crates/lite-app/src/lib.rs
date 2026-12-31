@@ -5,7 +5,8 @@
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -18,12 +19,13 @@ use lite_core::logging::Logger;
 use lite_core::pairing_service::{self, PairedConnection, PairingServer};
 use lite_core::protocol::{DISCOVERY_PORT, PAIRING_PORT};
 use lite_core::sync_service::{SyncScheduler, SyncServer, SyncState, SyncStatusStore};
-use lite_core::{app_version_serial, APP_DISPLAY_NAME};
+use lite_core::update::{self, UpdateInfo};
+use lite_core::{app_version_serial, APP_DISPLAY_NAME, APP_VERSION};
 use serde::Serialize;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::window::Color;
-use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_notification::NotificationExt;
 
@@ -52,6 +54,26 @@ struct AppState {
     // 仅用于持有后台服务生命周期，避免被提前 drop
     _sync_server: Mutex<Option<SyncServer>>,
     sync_scheduler: Mutex<Option<SyncScheduler>>,
+    update_info: Mutex<Option<UpdateInfo>>,
+    update_downloaded: Mutex<Option<PathBuf>>,
+    update_cancel: Mutex<Option<Arc<AtomicBool>>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct UpdateCheckView {
+    available: bool,
+    version: String,
+    current_version: String,
+    changelog: Vec<String>,
+    size: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct UpdateProgressView {
+    phase: String,
+    done: u64,
+    total: u64,
+    percent: Option<u32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -266,6 +288,151 @@ fn open_url(url: String) -> Result<(), String> {
             .map_err(|err| err.to_string())?;
     }
     Ok(())
+}
+
+#[tauri::command]
+async fn check_update(state: State<'_, AppState>) -> Result<UpdateCheckView, String> {
+    let info = tauri::async_runtime::spawn_blocking(|| {
+        update::fetch_manifest(update::UPDATE_URL, Duration::from_secs(8))
+    })
+    .await
+    .map_err(|err| format!("检查更新失败: {err}"))?
+    .map_err(|err| err.to_string())?;
+    let available = update::is_newer(&info.version, APP_VERSION);
+    let current_version = app_version_serial();
+    if available {
+        state
+            .logger
+            .info("update", format!("发现新版本 {}", info.version));
+        *state.update_info.lock().map_err(lock_err)? = Some(info.clone());
+        *state.update_downloaded.lock().map_err(lock_err)? = None;
+    } else {
+        state.logger.info("update", "检查更新：当前已是最新版本");
+        *state.update_info.lock().map_err(lock_err)? = None;
+        *state.update_downloaded.lock().map_err(lock_err)? = None;
+    }
+    Ok(UpdateCheckView {
+        available,
+        version: info.version,
+        current_version,
+        changelog: info.changelog,
+        size: info.size,
+    })
+}
+
+#[tauri::command]
+async fn download_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    language: String,
+) -> Result<(), String> {
+    let info = state
+        .update_info
+        .lock()
+        .map_err(lock_err)?
+        .clone()
+        .ok_or_else(|| "请先检查更新".to_string())?;
+    let updates_dir = state.paths.updates_dir();
+    let cancel = Arc::new(AtomicBool::new(false));
+    *state.update_cancel.lock().map_err(lock_err)? = Some(cancel.clone());
+    let language = if language == "en-US" { "en-US" } else { "zh-CN" }.to_string();
+    let progress_handle = app.clone();
+    let verify_handle = app.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        update::download_package(
+            &updates_dir,
+            &info,
+            &language,
+            &cancel,
+            |done, total| {
+                let percent = if total > 0 {
+                    Some(((done.min(total) * 100 / total) as u32).min(100))
+                } else {
+                    None
+                };
+                let _ = progress_handle.emit(
+                    "update-progress",
+                    UpdateProgressView {
+                        phase: "downloading".into(),
+                        done,
+                        total,
+                        percent,
+                    },
+                );
+            },
+            || {
+                let _ = verify_handle.emit(
+                    "update-progress",
+                    UpdateProgressView {
+                        phase: "verifying".into(),
+                        done: 0,
+                        total: 0,
+                        percent: Some(100),
+                    },
+                );
+            },
+        )
+    })
+    .await
+    .map_err(|err| format!("更新任务异常: {err}"))?;
+    *state.update_cancel.lock().map_err(lock_err)? = None;
+    let path = result.map_err(|err| err.to_string())?;
+    state
+        .logger
+        .info("update", format!("更新包下载并校验完成: {}", path.display()));
+    *state.update_downloaded.lock().map_err(lock_err)? = Some(path);
+    Ok(())
+}
+
+#[tauri::command]
+fn cancel_update(state: State<'_, AppState>) -> Result<(), String> {
+    if let Some(cancel) = state.update_cancel.lock().map_err(lock_err)?.as_ref() {
+        cancel.store(true, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn install_update(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let path = state
+            .update_downloaded
+            .lock()
+            .map_err(lock_err)?
+            .clone()
+            .ok_or_else(|| "尚未下载更新包".to_string())?;
+        if !path.is_file() {
+            return Err("更新包不存在，请重新下载".into());
+        }
+        // 与完整版一致：主程序退出后由 cmd 延迟静默运行 Inno 安装包；
+        // 安装器会先结束旧进程并卸载旧版，安装完成后由 [Run] 拉起新版。
+        let command = format!(
+            "ping -n 3 127.0.0.1 >nul & start \"\" \"{}\" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-",
+            path.display()
+        );
+        std::process::Command::new("cmd")
+            .args(["/C", command.as_str()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|err| format!("启动更新安装程序失败: {err}"))?;
+        state
+            .logger
+            .info("update", format!("已启动更新安装程序: {}", path.display()));
+        let handle = app.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(400));
+            handle.exit(0);
+        });
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (app, state);
+        Err("当前平台请前往官网下载更新".into())
+    }
 }
 
 #[tauri::command]
@@ -824,6 +991,10 @@ pub fn run() {
             open_config_dir,
             open_logs_dir,
             open_url,
+            check_update,
+            download_update,
+            cancel_update,
+            install_update,
             pick_folder,
             start_connection_mode,
             connection_mode_status,
@@ -842,6 +1013,8 @@ pub fn run() {
         .setup(|app| {
             let paths = ConfigPaths::default_paths();
             paths.ensure()?;
+            // 清理上次下载完成但未安装的更新包与残留临时文件
+            update::clear_cache(&paths.updates_dir());
             let config = Config::load_or_create(&paths.config_file)?;
             let identity = DeviceIdentity::load_or_create(&paths.identity_dir)?;
 
@@ -896,6 +1069,9 @@ pub fn run() {
                 sync_status,
                 _sync_server: Mutex::new(sync_server),
                 sync_scheduler: Mutex::new(Some(sync_scheduler)),
+                update_info: Mutex::new(None),
+                update_downloaded: Mutex::new(None),
+                update_cancel: Mutex::new(None),
             });
 
             let action_handle = app.handle().clone();
@@ -947,9 +1123,9 @@ pub fn run() {
 
             let show_item =
                 MenuItem::with_id(app, "show", "打开 LANSyncBox Lite", true, None::<&str>)?;
-            let config_item = MenuItem::with_id(app, "config", "打开配置目录", true, None::<&str>)?;
+            let settings_item = MenuItem::with_id(app, "settings", "设置", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show_item, &config_item, &quit_item])?;
+            let menu = Menu::with_items(app, &[&show_item, &settings_item, &quit_item])?;
 
             let icon = app
                 .default_window_icon()
@@ -963,10 +1139,9 @@ pub fn run() {
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id().as_ref() {
                     "show" => show_flyout(app),
-                    "config" => {
-                        if let Some(state) = app.try_state::<AppState>() {
-                            let _ = open_config_dir(state);
-                        }
+                    "settings" => {
+                        show_flyout(app);
+                        let _ = app.emit("open-settings", ());
                     }
                     "quit" => app.exit(0),
                     _ => {}

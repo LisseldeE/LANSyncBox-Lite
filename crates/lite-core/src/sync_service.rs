@@ -14,13 +14,13 @@ use std::time::{Duration, Instant};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Serialize;
 
-use crate::config::{Config, ConfigPaths, PeerConfig, SyncItemConfig};
+use crate::config::{Config, ConfigPaths, PeerConfig, SyncItemConfig, SyncMode};
 use crate::engine::{is_dir_path, SyncEngine};
 use crate::error::{Error, Result};
 use crate::identity::DeviceIdentity;
 use crate::logging::Logger;
-use crate::protocol::{WireFileEntry, WireMessage};
-use crate::reconcile::{Action, EntryMap, SyncEntry};
+use crate::protocol::{WireFileEntry, WireMessage, WireTombstone};
+use crate::reconcile::{Action, EntryMap, SyncEntry, Tombstone, TombstoneMap};
 use crate::state::now_unix;
 use crate::transport::{self, ClientStream};
 
@@ -353,25 +353,46 @@ fn handle_sync_connection(
                     }
                 };
                 status.set_syncing(&item_id);
-                let result = (|| -> Result<Vec<WireFileEntry>> {
+                let result = (|| -> Result<(Vec<WireFileEntry>, Vec<WireTombstone>)> {
                     let mut engine = open_engine(item, paths)?;
                     engine.scan_and_update_state()?;
+                    if item.mode == SyncMode::Mirror {
+                        // 镜像模式沿用 path + hash 语义，不保留墓碑
+                        engine.purge_all_tombstones()?;
+                    }
                     let entries = engine.local_entries()?;
-                    Ok(entries
-                        .into_values()
-                        .map(|entry| WireFileEntry {
-                            path: entry.path,
-                            hash: entry.hash,
-                            size: entry.size,
-                            mtime: entry.mtime,
-                        })
-                        .collect())
+                    let tombstones = engine.local_tombstones()?;
+                    Ok((
+                        entries
+                            .into_values()
+                            .map(|entry| WireFileEntry {
+                                id: entry.id,
+                                path: entry.path,
+                                hash: entry.hash,
+                                size: entry.size,
+                                mtime: entry.mtime,
+                                changed_at: entry.changed_at,
+                            })
+                            .collect(),
+                        tombstones
+                            .into_values()
+                            .map(|tomb| WireTombstone {
+                                id: tomb.id,
+                                path: tomb.path,
+                                hash: tomb.hash,
+                            })
+                            .collect(),
+                    ))
                 })();
                 match result {
-                    Ok(entries) => {
+                    Ok((entries, tombstones)) => {
                         transport::write_frame(
                             &mut stream,
-                            &WireMessage::SyncListResponse { item_id, entries },
+                            &WireMessage::SyncListResponse {
+                                item_id,
+                                entries,
+                                tombstones,
+                            },
                         )?;
                         status.set(&item.id, SyncState::Synced, "");
                     }
@@ -388,10 +409,12 @@ fn handle_sync_connection(
             }
             WireMessage::UploadStart {
                 item_id,
+                id,
                 path,
                 size,
                 hash,
                 mtime,
+                changed_at,
             } => {
                 let item = match item_for_peer(&config, &item_id, &peer_device_id) {
                     Ok(item) => item,
@@ -437,8 +460,15 @@ fn handle_sync_connection(
                     },
                 )?;
                 status.set_syncing(&item_id);
-                let result =
-                    engine.receive_file_from_reader(&path, &hash, size, mtime, &mut stream);
+                let result = engine.receive_file_from_reader(
+                    &path,
+                    &id,
+                    &hash,
+                    size,
+                    mtime,
+                    changed_at,
+                    &mut stream,
+                );
                 match result {
                     Ok(()) => {
                         transport::write_frame(
@@ -463,12 +493,17 @@ fn handle_sync_connection(
                     }
                 }
             }
-            WireMessage::CreateDirRequest { item_id, path } => {
+            WireMessage::CreateDirRequest {
+                item_id,
+                id,
+                path,
+                changed_at,
+            } => {
                 let result = (|| -> Result<()> {
                     let item = item_for_peer(&config, &item_id, &peer_device_id)?;
                     let engine = open_engine(item, paths)?;
                     status.set_syncing(&item_id);
-                    engine.create_dir_and_mark(&path)?;
+                    engine.create_dir_with_record(&path, &id, changed_at)?;
                     Ok(())
                 })();
                 match result {
@@ -503,9 +538,11 @@ fn handle_sync_connection(
                             &mut stream,
                             &WireMessage::DownloadStart {
                                 ok: false,
+                                id: String::new(),
                                 size: 0,
                                 hash: String::new(),
                                 mtime: 0.0,
+                                changed_at: 0.0,
                                 message: err.to_string(),
                             },
                         )?;
@@ -519,9 +556,11 @@ fn handle_sync_connection(
                             &mut stream,
                             &WireMessage::DownloadStart {
                                 ok: false,
+                                id: String::new(),
                                 size: 0,
                                 hash: String::new(),
                                 mtime: 0.0,
+                                changed_at: 0.0,
                                 message: err.to_string(),
                             },
                         )?;
@@ -529,15 +568,17 @@ fn handle_sync_connection(
                     }
                 };
                 status.set_syncing(&item_id);
-                match engine.file_transfer_info(&path) {
-                    Ok((size, hash, mtime)) => {
+                match engine.transfer_entry(&path) {
+                    Ok(entry) => {
                         transport::write_frame(
                             &mut stream,
                             &WireMessage::DownloadStart {
                                 ok: true,
-                                size,
-                                hash,
-                                mtime,
+                                id: entry.id.clone(),
+                                size: entry.size,
+                                hash: entry.hash.clone(),
+                                mtime: entry.mtime,
+                                changed_at: entry.changed_at,
                                 message: String::new(),
                             },
                         )?;
@@ -562,9 +603,11 @@ fn handle_sync_connection(
                             &mut stream,
                             &WireMessage::DownloadStart {
                                 ok: false,
+                                id: String::new(),
                                 size: 0,
                                 hash: String::new(),
                                 mtime: 0.0,
+                                changed_at: 0.0,
                                 message: err.to_string(),
                             },
                         )?;
@@ -572,7 +615,12 @@ fn handle_sync_connection(
                     }
                 }
             }
-            WireMessage::DeleteRequest { item_id, path } => {
+            WireMessage::DeleteRequest {
+                item_id,
+                id,
+                path,
+                hash,
+            } => {
                 let item = match item_for_peer(&config, &item_id, &peer_device_id) {
                     Ok(item) => item,
                     Err(err) => {
@@ -586,10 +634,18 @@ fn handle_sync_connection(
                         continue;
                     }
                 };
-                let result = open_engine(item, paths)
-                    .and_then(|engine| engine.delete_file_and_forget(&path));
+                let result = open_engine(item, paths).and_then(|engine| {
+                    if id.is_empty() && hash.is_empty() {
+                        // 镜像模式：按路径删除
+                        engine.delete_file_and_forget(&path)?;
+                        Ok(true)
+                    } else {
+                        // 双向模式：id + path + hash 三码一致才删除
+                        engine.delete_matching(&id, &path, &hash)
+                    }
+                });
                 match result {
-                    Ok(()) => {
+                    Ok(deleted) => {
                         transport::write_frame(
                             &mut stream,
                             &WireMessage::DeleteResult {
@@ -598,7 +654,11 @@ fn handle_sync_connection(
                             },
                         )?;
                         status.set(&item.id, SyncState::Synced, "");
-                        logger.info("sync", format!("删除文件 {path}"));
+                        if deleted {
+                            logger.info("sync", format!("删除文件 {path}"));
+                        } else {
+                            logger.info("sync", format!("版本已变化，跳过删除 {path}"));
+                        }
                     }
                     Err(err) => {
                         transport::write_frame(
@@ -609,6 +669,109 @@ fn handle_sync_connection(
                             },
                         )?;
                         status.set(&item.id, SyncState::Error, err.to_string());
+                    }
+                }
+            }
+            WireMessage::TombstoneResult {
+                item_id,
+                id,
+                path,
+                hash,
+                ok,
+            } => {
+                if ok {
+                    if let Ok(item) = item_for_peer(&config, &item_id, &peer_device_id) {
+                        if let Ok(engine) = open_engine(item, paths) {
+                            let _ = engine.purge_matching_tombstone(&id, &path, &hash);
+                        }
+                    }
+                }
+                // 回执消息不需要响应
+            }
+            WireMessage::AdoptRequest {
+                item_id,
+                id,
+                path,
+                hash,
+                changed_at,
+            } => {
+                let result = (|| -> Result<bool> {
+                    let item = item_for_peer(&config, &item_id, &peer_device_id)?;
+                    let engine = open_engine(item, paths)?;
+                    status.set_syncing(&item_id);
+                    engine.adopt_id_at_path(&path, &hash, &id, changed_at)
+                })();
+                match result {
+                    Ok(adopted) => {
+                        transport::write_frame(
+                            &mut stream,
+                            &WireMessage::AdoptResult {
+                                ok: adopted,
+                                message: if adopted {
+                                    String::new()
+                                } else {
+                                    "文件内容已变化，跳过合并".into()
+                                },
+                            },
+                        )?;
+                        status.set(&item_id, SyncState::Synced, "");
+                        if adopted {
+                            logger.info("sync", format!("合并逻辑 ID {path}"));
+                        }
+                    }
+                    Err(err) => {
+                        transport::write_frame(
+                            &mut stream,
+                            &WireMessage::AdoptResult {
+                                ok: false,
+                                message: err.to_string(),
+                            },
+                        )?;
+                        status.set(&item_id, SyncState::Error, err.to_string());
+                    }
+                }
+            }
+            WireMessage::RenameRequest {
+                item_id,
+                id,
+                from,
+                to,
+                hash,
+                changed_at,
+            } => {
+                let result = (|| -> Result<bool> {
+                    let item = item_for_peer(&config, &item_id, &peer_device_id)?;
+                    let engine = open_engine(item, paths)?;
+                    status.set_syncing(&item_id);
+                    engine.rename_remote_file(&id, &from, &to, &hash, changed_at)
+                })();
+                match result {
+                    Ok(applied) => {
+                        transport::write_frame(
+                            &mut stream,
+                            &WireMessage::RenameResult {
+                                ok: true,
+                                message: if applied {
+                                    String::new()
+                                } else {
+                                    "版本已变化，跳过改名".into()
+                                },
+                            },
+                        )?;
+                        status.set(&item_id, SyncState::Synced, "");
+                        if applied {
+                            logger.info("sync", format!("改名 {from} -> {to}"));
+                        }
+                    }
+                    Err(err) => {
+                        transport::write_frame(
+                            &mut stream,
+                            &WireMessage::RenameResult {
+                                ok: false,
+                                message: err.to_string(),
+                            },
+                        )?;
+                        status.set(&item_id, SyncState::Error, err.to_string());
                     }
                 }
             }
@@ -670,6 +833,7 @@ pub struct SyncOutcome {
     pub downloaded: usize,
     pub deleted: usize,
     pub conflicts: usize,
+    pub renamed: usize,
 }
 
 /// 连接端执行一次同步项对账与传输。
@@ -705,6 +869,10 @@ fn sync_item_once_inner(
         .ok_or_else(|| Error::Config("同步项缺少目标端配置".into()))?;
     let mut engine = open_engine(item, paths)?;
     engine.scan_and_update_state()?;
+    if item.mode == SyncMode::Mirror {
+        // 镜像模式不使用墓碑与逻辑 ID 对账，清理扫描产生的墓碑避免累积
+        engine.purge_all_tombstones()?;
+    }
 
     let mut stream = connect_sync_peer(config, identity, peer)?;
     // 只有真正建立连接后才进入「同步中」，避免对端离线时在同步中/未连接之间闪烁
@@ -718,8 +886,10 @@ fn sync_item_once_inner(
             item_id: item.id.clone(),
         },
     )?;
-    let remote_entries = match transport::read_frame(&mut stream)? {
-        WireMessage::SyncListResponse { entries, .. } => entries,
+    let (remote_entries, remote_tombstone_wire) = match transport::read_frame(&mut stream)? {
+        WireMessage::SyncListResponse {
+            entries, tombstones, ..
+        } => (entries, tombstones),
         WireMessage::Error { message } => return Err(Error::Protocol(message)),
         other => return Err(Error::Protocol(format!("未知响应: {other:?}"))),
     };
@@ -729,45 +899,108 @@ fn sync_item_once_inner(
             (
                 entry.path.clone(),
                 SyncEntry {
+                    id: entry.id,
                     path: entry.path,
                     hash: entry.hash,
                     size: entry.size,
                     mtime: entry.mtime,
+                    changed_at: entry.changed_at,
+                },
+            )
+        })
+        .collect();
+    let remote_tombstones: TombstoneMap = remote_tombstone_wire
+        .into_iter()
+        .map(|tomb| {
+            (
+                tomb.id.clone(),
+                Tombstone {
+                    id: tomb.id,
+                    path: tomb.path,
+                    hash: tomb.hash,
                 },
             )
         })
         .collect();
 
-    let actions = engine.plan(item.mode, item.direction, &remote)?;
+    let actions = engine.plan(item.mode, item.direction, &remote, &remote_tombstones)?;
     let mut outcome = SyncOutcome::default();
     for action in actions {
         match action {
-            Action::Upload { path } => {
-                if is_dir_path(&path) {
-                    create_remote_dir(&mut stream, &item.id, &path)?;
-                    engine.mark_dir_synced_now(&path)?;
+            Action::Upload { entry } => {
+                if is_dir_path(&entry.path) {
+                    create_remote_dir(&mut stream, &item.id, &entry)?;
+                    engine.mark_synced_now(&entry.path)?;
                 } else {
-                    upload_file(&mut engine, &mut stream, &item.id, &path)?;
+                    upload_entry(&mut engine, &mut stream, &item.id, &entry)?;
                 }
                 outcome.uploaded += 1;
             }
-            Action::Download { path } => {
-                if is_dir_path(&path) {
-                    engine.create_dir_and_mark(&path)?;
+            Action::Download { entry } => {
+                if is_dir_path(&entry.path) {
+                    engine.create_dir_from_entry(&entry)?;
                 } else {
-                    download_file(&mut engine, &mut stream, &item.id, &path)?;
+                    download_file(&mut engine, &mut stream, &item.id, &entry.path)?;
                 }
                 outcome.downloaded += 1;
             }
-            Action::DeleteRemote { path } => {
-                delete_remote_file(&mut engine, &mut stream, &item.id, &path)?;
+            Action::RenameRemote {
+                id,
+                from,
+                to,
+                hash,
+                changed_at,
+            } => {
+                rename_remote(
+                    &mut stream,
+                    &item.id,
+                    &id,
+                    &from,
+                    &to,
+                    &hash,
+                    changed_at,
+                )?;
+                outcome.renamed += 1;
+            }
+            Action::RenameLocal {
+                id,
+                from,
+                to,
+                changed_at,
+            } => {
+                engine.rename_local_file(&id, &from, &to, changed_at)?;
+                outcome.renamed += 1;
+            }
+            Action::AdoptRemote { entry } => {
+                let _ = adopt_remote(&mut stream, &item.id, &entry)?;
+            }
+            Action::AdoptLocal { entry } => {
+                engine.adopt_remote_entry(&entry)?;
+            }
+            Action::DeleteRemote { tombstone } => {
+                delete_remote_file(&mut engine, &mut stream, &item.id, &tombstone)?;
                 outcome.deleted += 1;
             }
-            Action::DeleteLocal { path } => {
-                // 远端已删除：先让远端清理墓碑，再删除本地并清理状态
-                delete_remote_file(&mut engine, &mut stream, &item.id, &path)?;
-                engine.delete_file_and_forget(&path)?;
+            Action::DeleteLocal { tombstone } => {
+                if tombstone.id.is_empty() {
+                    // 镜像模式：本地多余文件直接删除
+                    engine.delete_file_and_forget(&tombstone.path)?;
+                } else {
+                    // 远端墓碑三码匹配：删除本地并回执让远端清理墓碑
+                    let _ = engine.delete_matching(
+                        &tombstone.id,
+                        &tombstone.path,
+                        &tombstone.hash,
+                    )?;
+                    send_tombstone_result(&mut stream, &item.id, &tombstone, true)?;
+                }
                 outcome.deleted += 1;
+            }
+            Action::AckRemoteTombstone { tombstone } => {
+                send_tombstone_result(&mut stream, &item.id, &tombstone, true)?;
+            }
+            Action::PurgeLocalTombstone { id } => {
+                engine.purge_tombstone(&id)?;
             }
             Action::Conflict { path } => {
                 // 目录标记没有内容冲突，跳过让下一轮按最新目录状态重新对账
@@ -830,12 +1063,18 @@ pub fn propagate_item_deletion(
     }
 }
 
-fn create_remote_dir(stream: &mut ClientStream, item_id: &str, path: &str) -> Result<()> {
+fn create_remote_dir(
+    stream: &mut ClientStream,
+    item_id: &str,
+    entry: &SyncEntry,
+) -> Result<()> {
     transport::write_frame(
         stream,
         &WireMessage::CreateDirRequest {
             item_id: item_id.to_string(),
-            path: path.to_string(),
+            id: entry.id.clone(),
+            path: entry.path.clone(),
+            changed_at: entry.changed_at,
         },
     )?;
     match transport::read_frame(stream)? {
@@ -851,21 +1090,22 @@ fn create_remote_dir(stream: &mut ClientStream, item_id: &str, path: &str) -> Re
     }
 }
 
-fn upload_file(
+fn upload_entry(
     engine: &mut SyncEngine,
     stream: &mut ClientStream,
     item_id: &str,
-    path: &str,
+    entry: &SyncEntry,
 ) -> Result<()> {
-    let (size, hash, mtime) = engine.file_transfer_info(path)?;
     transport::write_frame(
         stream,
         &WireMessage::UploadStart {
             item_id: item_id.to_string(),
-            path: path.to_string(),
-            size,
-            hash,
-            mtime,
+            id: entry.id.clone(),
+            path: entry.path.clone(),
+            size: entry.size,
+            hash: entry.hash.clone(),
+            mtime: entry.mtime,
+            changed_at: entry.changed_at,
         },
     )?;
     match transport::read_frame(stream)? {
@@ -879,10 +1119,10 @@ fn upload_file(
         }
         other => return Err(Error::Protocol(format!("未知响应: {other:?}"))),
     }
-    engine.copy_file_to_writer(path, stream)?;
+    engine.copy_file_to_writer(&entry.path, stream)?;
     match transport::read_frame(stream)? {
         WireMessage::UploadResult { ok: true, .. } => {
-            engine.mark_synced_now(path)?;
+            engine.mark_synced_now(&entry.path)?;
             Ok(())
         }
         WireMessage::UploadResult { ok: false, message } => {
@@ -912,12 +1152,22 @@ fn download_file(
     match transport::read_frame(stream)? {
         WireMessage::DownloadStart {
             ok: true,
+            id,
             size,
             hash,
             mtime,
+            changed_at,
             ..
         } => {
-            let result = engine.receive_file_from_reader(path, &hash, size, mtime, stream);
+            let result = engine.receive_file_from_reader(
+                path,
+                &id,
+                &hash,
+                size,
+                mtime,
+                changed_at,
+                stream,
+            );
             let ok = result.is_ok();
             let _ = transport::write_frame(stream, &WireMessage::DownloadAck { ok });
             result
@@ -937,23 +1187,96 @@ fn delete_remote_file(
     engine: &mut SyncEngine,
     stream: &mut ClientStream,
     item_id: &str,
-    path: &str,
+    tombstone: &Tombstone,
 ) -> Result<()> {
     transport::write_frame(
         stream,
         &WireMessage::DeleteRequest {
             item_id: item_id.to_string(),
-            path: path.to_string(),
+            id: tombstone.id.clone(),
+            path: tombstone.path.clone(),
+            hash: tombstone.hash.clone(),
         },
     )?;
     match transport::read_frame(stream)? {
         WireMessage::DeleteResult { ok: true, .. } => {
-            engine.forget_path(path)?;
+            if !tombstone.id.is_empty() {
+                engine.purge_tombstone(&tombstone.id)?;
+            }
             Ok(())
         }
         WireMessage::DeleteResult { ok: false, message } => {
             Err(Error::Protocol(if message.is_empty() {
                 "目标端删除文件失败".into()
+            } else {
+                message
+            }))
+        }
+        other => Err(Error::Protocol(format!("未知响应: {other:?}"))),
+    }
+}
+
+fn send_tombstone_result(
+    stream: &mut ClientStream,
+    item_id: &str,
+    tombstone: &Tombstone,
+    ok: bool,
+) -> Result<()> {
+    transport::write_frame(
+        stream,
+        &WireMessage::TombstoneResult {
+            item_id: item_id.to_string(),
+            id: tombstone.id.clone(),
+            path: tombstone.path.clone(),
+            hash: tombstone.hash.clone(),
+            ok,
+        },
+    )
+}
+
+fn adopt_remote(stream: &mut ClientStream, item_id: &str, entry: &SyncEntry) -> Result<bool> {
+    transport::write_frame(
+        stream,
+        &WireMessage::AdoptRequest {
+            item_id: item_id.to_string(),
+            id: entry.id.clone(),
+            path: entry.path.clone(),
+            hash: entry.hash.clone(),
+            changed_at: entry.changed_at,
+        },
+    )?;
+    match transport::read_frame(stream)? {
+        WireMessage::AdoptResult { ok, .. } => Ok(ok),
+        other => Err(Error::Protocol(format!("未知响应: {other:?}"))),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rename_remote(
+    stream: &mut ClientStream,
+    item_id: &str,
+    id: &str,
+    from: &str,
+    to: &str,
+    hash: &str,
+    changed_at: f64,
+) -> Result<()> {
+    transport::write_frame(
+        stream,
+        &WireMessage::RenameRequest {
+            item_id: item_id.to_string(),
+            id: id.to_string(),
+            from: from.to_string(),
+            to: to.to_string(),
+            hash: hash.to_string(),
+            changed_at,
+        },
+    )?;
+    match transport::read_frame(stream)? {
+        WireMessage::RenameResult { ok: true, .. } => Ok(()),
+        WireMessage::RenameResult { ok: false, message } => {
+            Err(Error::Protocol(if message.is_empty() {
+                "目标端改名失败".into()
             } else {
                 message
             }))
@@ -981,7 +1304,7 @@ fn conflict_copy_path(engine: &SyncEngine, path: &str) -> String {
     candidate
 }
 
-/// 冲突处理：保留本地版本为冲突副本并同步到对端，再用远端版本覆盖原文件。
+/// 冲突处理：保留本地版本为冲突副本（新逻辑 ID）并同步到对端，再用远端版本覆盖原文件。
 fn resolve_conflict(
     engine: &mut SyncEngine,
     stream: &mut ClientStream,
@@ -992,8 +1315,8 @@ fn resolve_conflict(
     let conflict_rel = conflict_copy_path(engine, path);
     let conflict_abs = engine.local_path(&conflict_rel)?;
     fs::copy(&abs, &conflict_abs)?;
-    engine.file_transfer_info(&conflict_rel)?;
-    upload_file(engine, stream, item_id, &conflict_rel)?;
+    let conflict_entry = engine.register_local_file(&conflict_rel)?;
+    upload_entry(engine, stream, item_id, &conflict_entry)?;
     download_file(engine, stream, item_id, path)?;
     Ok(())
 }
@@ -1124,17 +1447,19 @@ impl SyncScheduler {
                                     + outcome.downloaded
                                     + outcome.deleted
                                     + outcome.conflicts
+                                    + outcome.renamed
                                     > 0
                                 {
                                     scheduler_logger.info(
                                         "sync",
                                         format!(
-                                            "同步项 {}: 上传 {} 下载 {} 删除 {} 冲突 {}",
+                                            "同步项 {}: 上传 {} 下载 {} 删除 {} 冲突 {} 改名 {}",
                                             item.id,
                                             outcome.uploaded,
                                             outcome.downloaded,
                                             outcome.deleted,
-                                            outcome.conflicts
+                                            outcome.conflicts,
+                                            outcome.renamed
                                         ),
                                     );
                                 }
@@ -1350,6 +1675,33 @@ mod tests {
             fs::read_to_string(a_root.join("from-b.txt")).unwrap(),
             "hello b2"
         );
+
+        // B 改名 -> A 跟随改名（保持同一逻辑 ID）
+        fs::rename(b_root.join("from-b.txt"), b_root.join("moved.txt")).unwrap();
+        let outcome = sync_item_once(&a_config, &a_paths, &a_id, &item).unwrap();
+        assert_eq!(outcome.renamed, 1);
+        assert!(!a_root.join("from-b.txt").exists());
+        assert_eq!(
+            fs::read_to_string(a_root.join("moved.txt")).unwrap(),
+            "hello b2"
+        );
+
+        // 删除整棵目录（含文件与空子目录）：对端离线期间删除，恢复后不应把空目录同步回来
+        fs::create_dir_all(a_root.join("tree").join("empty")).unwrap();
+        fs::write(a_root.join("tree").join("sub.txt"), "tree file").unwrap();
+        let _ = sync_item_once(&a_config, &a_paths, &a_id, &item).unwrap();
+        assert!(b_root.join("tree").join("sub.txt").exists());
+        assert!(b_root.join("tree").join("empty").is_dir());
+
+        // 模拟 B 离线：不执行同步，A 删除整个目录
+        fs::remove_dir_all(a_root.join("tree")).unwrap();
+        let outcome = sync_item_once(&a_config, &a_paths, &a_id, &item).unwrap();
+        assert!(outcome.deleted >= 2);
+        assert!(!b_root.join("tree").exists());
+        // 再同步一轮，确认空目录没有复活到删除端
+        let _ = sync_item_once(&a_config, &a_paths, &a_id, &item).unwrap();
+        assert!(!a_root.join("tree").exists());
+        assert!(!b_root.join("tree").exists());
 
         // 镜像模式：B 多出的文件会被删除
         let mut mirror_item = item.clone();

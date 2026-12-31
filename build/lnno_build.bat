@@ -8,6 +8,7 @@ cd /d "%~dp0"
 
 REM Keep in sync with lite_core::APP_VERSION (R1.0.0.0 -> installer 1.0.0.0)
 set "APPVER=1.0.0.0"
+if not "%~2"=="" set "APPVER=%~2"
 echo Version: %APPVER%
 
 REM Locate Inno Setup compiler (ISCC.exe) - cover per-user and system installs.

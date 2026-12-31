@@ -149,18 +149,17 @@
       <button class="icon-btn" id="aboutBack" aria-label="返回" data-i18n-aria="返回">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6" /></svg>
       </button>
-      <span class="wizard-title" data-i18n="关于">关于</span>
+      <span class="wizard-title" id="aboutTitle" data-i18n="关于">关于</span>
       <span class="icon-btn" aria-hidden="true"></span>
     </header>
-    <div class="about-body">
+    <div class="about-body" id="aboutBody">
       <img class="about-icon" src="icon.png" alt="" />
       <div class="about-name">LANSyncBox Lite</div>
       <div class="about-version"><span data-i18n="版本">版本</span> <span id="aboutVersion">R1.0.0.0</span></div>
-      <p class="about-desc" data-i18n="轻量局域网文件同步工具">轻量局域网文件同步工具</p>
-      <p class="about-desc-sub" data-i18n="配对后双向或镜像同步指定目录">配对后双向或镜像同步指定目录</p>
+      <p class="about-desc" data-i18n="轻量化局域网目录自动实时同步工具">轻量化局域网目录自动实时同步工具</p>
       <div class="about-meta">
         <div class="about-line"><span data-i18n="作者">作者</span>: Lisselde_E</div>
-        <button class="about-link" data-url="https://github.com/LisseldeE/LANSyncBox">GitHub: LisseldeE/LANSyncBox</button>
+        <button class="about-link" data-url="https://github.com/LisseldeE/LANSyncBox-Lite">GitHub: LisseldeE/LANSyncBox-Lite</button>
       </div>
       <div class="about-links">
         <button class="about-link" data-url="https://lansyncbox.com/#feedback" data-i18n="问题反馈">问题反馈</button>
@@ -177,6 +176,22 @@
       <div class="about-actions">
         <button class="btn primary" id="aboutCheckUpdate" data-i18n="检查更新">检查更新</button>
         <button class="btn ghost" id="aboutClose" data-i18n="关闭">关闭</button>
+      </div>
+    </div>
+    <div class="update-body" id="updateBody" hidden>
+      <div class="update-head">
+        <div class="update-title" id="updateTitle"></div>
+        <div class="update-current" id="updateCurrent"></div>
+      </div>
+      <div class="update-section-title" data-i18n="更新内容">更新内容</div>
+      <div class="update-log" id="updateLog"></div>
+      <div class="update-bar" id="updateBar" hidden>
+        <div class="update-bar-fill" id="updateFill"></div>
+      </div>
+      <div class="update-status" id="updateStatus"></div>
+      <div class="update-actions">
+        <button class="btn ghost" id="updateCancel" data-i18n="取消">取消</button>
+        <button class="btn primary" id="updateDownload" data-i18n="更新">更新</button>
       </div>
     </div>
   </div>

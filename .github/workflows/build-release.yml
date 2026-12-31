@@ -1,0 +1,82 @@
+name: Build & Release
+
+on:
+  push:
+    tags:
+      - 'main-R*'
+
+permissions:
+  contents: write
+
+env:
+  APP_NAME: LANSyncBoxLite
+  WIN_ASSET: LANSyncBoxLite_Setup.exe
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: 准备 Inno Setup
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+
+      - name: 构建可执行文件
+        shell: pwsh
+        run: |
+          & "$env:GITHUB_WORKSPACE\build\build.bat" ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Inno Setup 编译安装包
+        shell: pwsh
+        run: |
+          $ver = "${{ github.ref_name }}" -replace '^main-R', ''
+          & "$env:GITHUB_WORKSPACE\build\lnno_build.bat" ci $ver
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $out = Join-Path $env:GITHUB_WORKSPACE "out"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          Copy-Item "$env:GITHUB_WORKSPACE\build\dist\LANSyncBoxLite_Setup.exe" `
+            (Join-Path $out "${{ env.WIN_ASSET }}") -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: out/${{ env.WIN_ASSET }}
+          if-no-files-found: error
+
+  release:
+    needs: [build-windows]
+    if: ${{ needs.build-windows.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: 发布 Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          TITLE="${APP_NAME}_R${GITHUB_REF_NAME#main-R}"
+          ls -l dist
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+            gh release edit "$TAG" --title "$TITLE"
+          else
+            gh release create "$TAG" dist/* --title "$TITLE"
+          fi

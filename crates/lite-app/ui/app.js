@@ -121,8 +121,8 @@ const EN = {
   "语言已切换": "Language changed",
   "关于": "About",
   "版本": "Version",
-  "轻量局域网文件同步工具": "Lightweight LAN file sync tool",
-  "配对后双向或镜像同步指定目录": "Pair folders for two-way or mirror sync after pairing",
+  "轻量化局域网目录自动实时同步工具":
+    "Lightweight automated real-time LAN folder sync tool",
   "作者": "Author",
   "开源协议": "License",
   "问题反馈": "Feedback",
@@ -131,7 +131,19 @@ const EN = {
   "用户协议": "Terms",
   "隐私政策": "Privacy",
   "检查更新": "Check for updates",
-  "检查更新功能将在后续版本接入": "Update checks will be added in a future version",
+  "检查中…": "Checking…",
+  "已是最新版本": "You're on the latest version",
+  "软件更新": "Software Update",
+  "更新内容": "What's new",
+  "暂无更新说明": "No release notes",
+  "发现新版本 {version}": "New version {version} available",
+  "当前版本 {version}": "Current version {version}",
+  "更新": "Update",
+  "正在下载…": "Downloading…",
+  "正在下载… {percent}%": "Downloading… {percent}%",
+  "正在校验安装包…": "Verifying installer…",
+  "校验通过，即将退出并安装更新": "Verified. The app will exit and install the update.",
+  "更新失败：{error}": "Update failed: {error}",
 };
 
 function t(key, vars) {
@@ -156,6 +168,7 @@ function applyStaticLanguage() {
     node.setAttribute("aria-label", t(node.dataset.i18nAria));
   });
   updateLanguageControl();
+  refreshUpdateTexts();
 }
 
 function updateLanguageControl() {
@@ -509,6 +522,7 @@ function closeWizard(skipCleanup) {
   const previousView = state.view;
   stopPolling();
   $("wizard").hidden = true;
+  lastWizardView = null;
   state = { ...INITIAL_STATE };
   if (!skipCleanup) {
     if (previousView === "target") {
@@ -532,6 +546,10 @@ $("wizardBack").addEventListener("click", () => {
       showWizard();
       runDiscovery();
       break;
+    case "mode":
+      state.view = "code";
+      renderWizard();
+      break;
     case "local":
       state.view = "mode";
       renderWizard();
@@ -549,10 +567,14 @@ $("wizardBack").addEventListener("click", () => {
   }
 });
 
+let lastWizardView = null;
+
 function renderWizard() {
   const view = state.view;
+  const viewChanged = lastWizardView !== view;
+  lastWizardView = view;
   $("wizardTitle").textContent = t(WIZARD_TITLES[view] || "添加同步项");
-  $("wizardBack").hidden = !["code", "local", "remote", "confirm"].includes(view);
+  $("wizardBack").hidden = !["code", "mode", "local", "remote", "confirm"].includes(view);
   const body = $("wizardBody");
   const foot = $("wizardFoot");
   clear(body);
@@ -568,11 +590,16 @@ function renderWizard() {
     case "confirm": renderConfirm(body, foot); break;
     default: break;
   }
-  body.classList.remove("step-enter");
+  body.classList.remove("step-enter", "content-refresh");
   foot.classList.remove("step-enter");
-  void body.offsetWidth;
-  body.classList.add("step-enter");
-  foot.classList.add("step-enter");
+  if (viewChanged) {
+    void body.offsetWidth;
+    body.classList.add("step-enter");
+    foot.classList.add("step-enter");
+  } else {
+    void body.offsetWidth;
+    body.classList.add("content-refresh");
+  }
 }
 
 /* ---------- 目标端：进入连接模式 ---------- */
@@ -865,13 +892,16 @@ function renderMode(body, foot) {
   body.append(el("p", "step-desc", t("选择两个目录之间的同步方式。")));
 
   const grid = el("div", "mode-grid");
+  const cards = {};
   const makeCard = (value, title, desc) => {
     const card = el("button", "mode-card" + (state.mode === value ? " active" : ""));
     card.append(el("div", "mode-title", title), el("div", "mode-desc", desc));
     card.addEventListener("click", () => {
+      if (state.mode === value) return;
       state.mode = value;
-      renderWizard();
+      update();
     });
+    cards[value] = card;
     return card;
   };
   grid.append(
@@ -880,24 +910,39 @@ function renderMode(body, foot) {
   );
   body.append(grid);
 
-  if (state.mode === "mirror") {
-    body.append(el("p", "step-hint", t("镜像模式下，目标端多出的文件会被删除，请确认方向。")));
+  const extra = el("div", "mode-extra");
+  body.append(extra);
+
+  const renderExtra = () => {
+    clear(extra);
+    if (state.mode !== "mirror") return;
+    extra.append(el("p", "step-hint", t("镜像模式下，目标端多出的文件会被删除，请确认方向。")));
     const list = el("div", "direction-list");
+    const rows = {};
     const makeDirection = (value, label) => {
       const row = el("button", "direction-row" + (state.direction === value ? " active" : ""));
       row.append(el("span", "", label));
       row.addEventListener("click", () => {
+        if (state.direction === value) return;
         state.direction = value;
-        renderWizard();
+        Object.entries(rows).forEach(([key, node]) => node.classList.toggle("active", key === value));
       });
+      rows[value] = row;
       return row;
     };
     list.append(
       makeDirection("local_to_remote", t("本机 → 目标端（本机为准）")),
       makeDirection("remote_to_local", t("目标端 → 本机（目标端为准）"))
     );
-    body.append(list);
-  }
+    extra.append(list);
+  };
+
+  const update = () => {
+    Object.entries(cards).forEach(([key, node]) => node.classList.toggle("active", key === state.mode));
+    renderExtra();
+  };
+
+  renderExtra();
 
   foot.append(button(t("下一步"), "btn primary", () => {
     state.view = "local";
@@ -1092,14 +1137,161 @@ $("closeBtn").addEventListener("click", () => invoke("hide_flyout"));
 $("openLogs").addEventListener("click", () => {
   invoke("open_logs_dir").catch((err) => toast(String(err)));
 });
+const updateState = {
+  view: "about", // about | update
+  phase: "idle", // idle | downloading | verifying | launching | failed
+  info: null,
+  lastPercent: null,
+  lastError: "",
+};
+
+function setUpdateBar(percent, indeterminate) {
+  const bar = $("updateBar");
+  const fill = $("updateFill");
+  bar.hidden = false;
+  bar.classList.toggle("indeterminate", !!indeterminate);
+  fill.style.width = indeterminate ? "" : `${Math.max(0, Math.min(100, percent ?? 0))}%`;
+}
+
+function hideUpdateBar() {
+  const bar = $("updateBar");
+  bar.hidden = true;
+  bar.classList.remove("indeterminate");
+}
+
+function setUpdateStatus(text, isError) {
+  const node = $("updateStatus");
+  node.textContent = text;
+  node.classList.toggle("error", !!isError);
+}
+
+function renderUpdateLog() {
+  const log = $("updateLog");
+  clear(log);
+  const items = updateState.info?.changelog || [];
+  if (!items.length) {
+    log.append(el("div", "update-log-empty", t("暂无更新说明")));
+    return;
+  }
+  for (const item of items) {
+    log.append(el("div", "update-log-item", item));
+  }
+}
+
+function refreshUpdateControls() {
+  const dlBtn = $("updateDownload");
+  const cancelBtn = $("updateCancel");
+  if (!dlBtn || !cancelBtn) return;
+  const phase = updateState.phase;
+  const busy = phase === "downloading" || phase === "verifying" || phase === "launching";
+  dlBtn.disabled = busy;
+  dlBtn.textContent = phase === "failed" ? t("重试") : t("更新");
+  cancelBtn.disabled = phase === "launching";
+  cancelBtn.textContent = t("取消");
+  if (phase === "downloading") {
+    if (updateState.lastPercent != null) {
+      setUpdateBar(updateState.lastPercent, false);
+      setUpdateStatus(t("正在下载… {percent}%", { percent: updateState.lastPercent }), false);
+    } else {
+      setUpdateBar(0, true);
+      setUpdateStatus(t("正在下载…"), false);
+    }
+  } else if (phase === "verifying") {
+    setUpdateBar(100, false);
+    setUpdateStatus(t("正在校验安装包…"), false);
+  } else if (phase === "launching") {
+    setUpdateBar(100, false);
+    setUpdateStatus(t("校验通过，即将退出并安装更新"), false);
+  } else if (phase === "failed") {
+    hideUpdateBar();
+    setUpdateStatus(t("更新失败：{error}", { error: updateState.lastError }), true);
+  } else {
+    hideUpdateBar();
+    setUpdateStatus("", false);
+  }
+}
+
+function refreshUpdateTexts() {
+  const inUpdate = updateState.view === "update";
+  $("aboutTitle").textContent = t(inUpdate ? "软件更新" : "关于");
+  if (!inUpdate || !updateState.info) return;
+  $("updateTitle").textContent = t("发现新版本 {version}", { version: updateState.info.version });
+  $("updateCurrent").textContent = t("当前版本 {version}", { version: updateState.info.current_version });
+  renderUpdateLog();
+  refreshUpdateControls();
+}
+
+function showAboutBody() {
+  updateState.view = "about";
+  $("updateBody").hidden = true;
+  $("aboutBody").hidden = false;
+  $("aboutTitle").textContent = t("关于");
+}
+
+function showUpdateView(data) {
+  updateState.view = "update";
+  updateState.phase = "idle";
+  updateState.info = data;
+  updateState.lastPercent = null;
+  updateState.lastError = "";
+  $("aboutBody").hidden = true;
+  $("updateBody").hidden = false;
+  refreshUpdateTexts();
+}
+
+function backFromUpdate() {
+  if (updateState.phase === "downloading" || updateState.phase === "verifying") {
+    invoke("cancel_update").catch(() => {});
+  }
+  updateState.phase = "idle";
+  updateState.info = null;
+  updateState.lastPercent = null;
+  updateState.lastError = "";
+  hideUpdateBar();
+  setUpdateStatus("", false);
+  showAboutBody();
+}
+
+async function startDownload() {
+  if (!updateState.info) return;
+  if (["downloading", "verifying", "launching"].includes(updateState.phase)) return;
+  updateState.phase = "downloading";
+  updateState.lastPercent = null;
+  updateState.lastError = "";
+  refreshUpdateControls();
+  try {
+    await invoke("download_update", { language: currentLang });
+    if (updateState.view !== "update" || updateState.phase === "idle" || updateState.phase === "failed") return;
+    updateState.phase = "launching";
+    refreshUpdateControls();
+    await invoke("install_update");
+  } catch (err) {
+    if (updateState.view !== "update" || updateState.phase === "idle") return;
+    updateState.phase = "failed";
+    updateState.lastError = String(err);
+    refreshUpdateControls();
+  }
+}
+
 function openAbout() {
   const view = $("aboutView");
   if (lastDashboard) $("aboutVersion").textContent = lastDashboard.version || "";
+  showAboutBody();
   view.hidden = false;
   requestAnimationFrame(() => view.classList.add("open"));
 }
 
 function closeAbout() {
+  if (updateState.view === "update") {
+    if (updateState.phase === "downloading" || updateState.phase === "verifying") {
+      invoke("cancel_update").catch(() => {});
+    }
+    updateState.phase = "idle";
+    updateState.info = null;
+    updateState.lastPercent = null;
+    updateState.lastError = "";
+    showAboutBody();
+  }
   const view = $("aboutView");
   view.classList.remove("open");
   setTimeout(() => {
@@ -1107,10 +1299,54 @@ function closeAbout() {
   }, 230);
 }
 
+window.__TAURI__.event.listen("update-progress", (event) => {
+  if (updateState.view !== "update") return;
+  if (updateState.phase !== "downloading" && updateState.phase !== "verifying") return;
+  const payload = event.payload || {};
+  if (payload.phase === "verifying") {
+    updateState.phase = "verifying";
+    refreshUpdateControls();
+    return;
+  }
+  if (payload.phase === "downloading") {
+    updateState.phase = "downloading";
+    updateState.lastPercent = payload.percent != null ? payload.percent : null;
+    refreshUpdateControls();
+  }
+});
+
+window.__TAURI__.event.listen("open-settings", () => {
+  if (!$("aboutView").hidden) closeAbout();
+  openSettings();
+});
+
 $("openAbout").addEventListener("click", openAbout);
-$("aboutBack").addEventListener("click", closeAbout);
+$("aboutBack").addEventListener("click", () => {
+  if (updateState.view === "update") backFromUpdate();
+  else closeAbout();
+});
 $("aboutClose").addEventListener("click", closeAbout);
-$("aboutCheckUpdate").addEventListener("click", () => toast(t("检查更新功能将在后续版本接入")));
+$("aboutCheckUpdate").addEventListener("click", async () => {
+  const btn = $("aboutCheckUpdate");
+  if (btn.disabled) return;
+  btn.disabled = true;
+  btn.textContent = t("检查中…");
+  try {
+    const data = await invoke("check_update");
+    if (data.available) {
+      showUpdateView(data);
+    } else {
+      toast(t("已是最新版本"));
+    }
+  } catch (err) {
+    toast(String(err));
+  } finally {
+    btn.disabled = false;
+    btn.textContent = t("检查更新");
+  }
+});
+$("updateCancel").addEventListener("click", backFromUpdate);
+$("updateDownload").addEventListener("click", startDownload);
 document.querySelectorAll(".about-link[data-url]").forEach((link) => {
   link.addEventListener("click", () => {
     invoke("open_url", { url: link.dataset.url }).catch((err) => toast(String(err)));

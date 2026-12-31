@@ -8,7 +8,8 @@ use crate::error::{Error, Result};
 
 /// 协议标识：Lite 与标准版彻底隔离，收到标准版握手直接拒绝。
 pub const PROTOCOL_ID: &str = "lansyncbox-lite";
-pub const PROTOCOL_VERSION: u16 = 1;
+/// v2：双向同步升级为逻辑文件 ID 模型（ID/墓碑/三码删除/改名/合并）。
+pub const PROTOCOL_VERSION: u16 = 2;
 
 /// UDP 发现专用端口，避开标准版 9527/9528-9537。
 pub const DISCOVERY_PORT: u16 = 19528;
@@ -108,21 +109,25 @@ pub enum WireMessage {
         ok: bool,
         message: String,
     },
-    /// 同步连接：请求目标端某个同步项的当前文件摘要。
+    /// 同步连接：请求目标端某个同步项的当前文件摘要与墓碑。
     SyncListRequest {
         item_id: String,
     },
     SyncListResponse {
         item_id: String,
         entries: Vec<WireFileEntry>,
+        #[serde(default)]
+        tombstones: Vec<WireTombstone>,
     },
     /// 上传：控制帧 -> UploadReady -> 原始字节流 -> UploadResult
     UploadStart {
         item_id: String,
+        id: String,
         path: String,
         size: u64,
         hash: String,
         mtime: f64,
+        changed_at: f64,
     },
     UploadReady {
         ok: bool,
@@ -135,7 +140,9 @@ pub enum WireMessage {
     /// 在目标端创建空目录。
     CreateDirRequest {
         item_id: String,
+        id: String,
         path: String,
+        changed_at: f64,
     },
     CreateDirResult {
         ok: bool,
@@ -148,19 +155,57 @@ pub enum WireMessage {
     },
     DownloadStart {
         ok: bool,
+        id: String,
         size: u64,
         hash: String,
         mtime: f64,
+        changed_at: f64,
         message: String,
     },
     DownloadAck {
         ok: bool,
     },
+    /// 删除：双向要求 id + path + hash 三码一致；镜像模式下 id/hash 为空，按路径删除。
     DeleteRequest {
         item_id: String,
+        id: String,
         path: String,
+        hash: String,
     },
     DeleteResult {
+        ok: bool,
+        message: String,
+    },
+    /// 主动端处理完远端墓碑后回执，目标端据此清理墓碑。
+    TombstoneResult {
+        item_id: String,
+        id: String,
+        path: String,
+        hash: String,
+        ok: bool,
+    },
+    /// 同路径同内容但 ID 不同：请求目标端采用主动端的逻辑 ID。
+    AdoptRequest {
+        item_id: String,
+        id: String,
+        path: String,
+        hash: String,
+        changed_at: f64,
+    },
+    AdoptResult {
+        ok: bool,
+        message: String,
+    },
+    /// 同一逻辑 ID 改名：把目标端的 from 改名为 to。
+    RenameRequest {
+        item_id: String,
+        id: String,
+        from: String,
+        to: String,
+        hash: String,
+        changed_at: f64,
+    },
+    RenameResult {
         ok: bool,
         message: String,
     },
@@ -180,10 +225,20 @@ pub enum WireMessage {
 /// 同步连接中传输的文件摘要。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WireFileEntry {
+    pub id: String,
     pub path: String,
     pub hash: String,
     pub size: u64,
     pub mtime: f64,
+    pub changed_at: f64,
+}
+
+/// 同步连接中传输的删除墓碑（三码：id + path + hash）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireTombstone {
+    pub id: String,
+    pub path: String,
+    pub hash: String,
 }
 
 /// 通过协议传输的同步项配置（与 `config::SyncItemConfig` 对应）。
