@@ -28,9 +28,42 @@ pub fn send_to(socket: &UdpSocket, packet: &DiscoveryPacket, target: SocketAddr)
 /// 向局域网广播发现包；同时向本机回环发送一次，便于同机测试。
 pub fn broadcast(socket: &UdpSocket, packet: &DiscoveryPacket, port: u16) -> Result<()> {
     let bytes = packet.encode()?;
-    socket.send_to(&bytes, (Ipv4Addr::BROADCAST, port))?;
-    let _ = socket.send_to(&bytes, (Ipv4Addr::LOCALHOST, port));
+    for target in probe_targets(port) {
+        let _ = socket.send_to(&bytes, target);
+    }
     Ok(())
+}
+
+/// 计算探测目标：受限广播 + 回环 + 每个本机 IPv4 接口的单播地址与子网定向广播。
+///
+/// Windows 上 255.255.255.255 往往只从默认路由网卡发出，多网卡/桥接/虚拟网卡场景会漏发；
+/// 逐接口补发可避免目标端收不到探测包。
+pub fn probe_targets(port: u16) -> Vec<SocketAddr> {
+    let mut ips: Vec<Ipv4Addr> = vec![Ipv4Addr::BROADCAST, Ipv4Addr::LOCALHOST];
+    if let Ok(interfaces) = if_addrs::get_if_addrs() {
+        for iface in interfaces {
+            if let if_addrs::IfAddr::V4(v4) = iface.addr {
+                if v4.ip.is_loopback() || v4.ip.is_unspecified() {
+                    continue;
+                }
+                ips.push(v4.ip);
+                let broadcast = v4.broadcast.unwrap_or_else(|| {
+                    let mask = u32::from(v4.netmask);
+                    Ipv4Addr::from(u32::from(v4.ip) | !mask)
+                });
+                if !broadcast.is_unspecified() && !broadcast.is_broadcast() {
+                    ips.push(broadcast);
+                } else {
+                    ips.push(Ipv4Addr::BROADCAST);
+                }
+            }
+        }
+    }
+    ips.sort();
+    ips.dedup();
+    ips.into_iter()
+        .map(|ip| SocketAddr::from((ip, port)))
+        .collect()
 }
 
 /// 在超时内接收一个合法的 Lite 发现包；标准版包或损坏包会被忽略。
@@ -45,7 +78,14 @@ pub fn recv_timeout(
             Ok(packet) => Ok(Some((packet, addr))),
             Err(_) => Ok(None),
         },
-        Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => Ok(None),
+        Err(err)
+            if matches!(
+                err.kind(),
+                ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::ConnectionReset
+            ) =>
+        {
+            Ok(None)
+        }
         Err(err) => Err(err.into()),
     }
 }

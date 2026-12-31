@@ -9,6 +9,12 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>LANSyncBox Lite</title>
+  <style>
+    html, body { background: #f4f5f7; }
+    @media (prefers-color-scheme: dark) {
+      html, body { background: #141416; }
+    }
+  </style>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -18,27 +24,26 @@
         <span class="brand-dot"></span>
         <span>LANSyncBox Lite</span>
       </div>
-      <button class="icon-btn" id="closeBtn" title="收起" aria-label="收起">
+      <button class="icon-btn" id="closeBtn" title="收起" aria-label="收起" data-i18n-title="收起" data-i18n-aria="收起">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" /></svg>
       </button>
     </header>
 
     <section class="device">
-      <div class="device-name" id="deviceName">正在读取设备信息…</div>
+      <div class="device-name" id="deviceName" data-i18n="正在读取设备信息…">正在读取设备信息…</div>
       <div class="device-row">
         <div class="device-meta">
           <span id="listenPort"></span>
-          <span id="fingerprint" title="设备证书指纹"></span>
+          <span id="fingerprint" title="设备证书指纹" data-i18n-title="设备证书指纹"></span>
         </div>
-        <button class="link-btn" id="autostartBtn" title="开机自启">自启：开</button>
       </div>
     </section>
 
     <div class="list-head">
-      <span class="list-title">同步项</span>
+      <span class="list-title" data-i18n="同步项">同步项</span>
       <button class="add-btn" id="addBtn">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
-        添加同步项
+        <span data-i18n="添加同步项">添加同步项</span>
       </button>
     </div>
 
@@ -46,30 +51,30 @@
 
     <footer class="footer">
       <div class="footer-actions">
-        <button class="link-btn" id="syncNow">立即同步</button>
-        <button class="link-btn" id="openLogs">日志</button>
-        <button class="link-btn" id="openConfig">配置目录</button>
+        <button class="link-btn" id="syncNow" data-i18n="立即同步">立即同步</button>
+        <button class="link-btn" id="openLogs" data-i18n="日志">日志</button>
+        <button class="link-btn" id="openSettings" data-i18n="设置">设置</button>
       </div>
-      <span class="footer-version" id="appVersion">Lite R1.0.0.0</span>
+      <span class="footer-version" id="appVersion">R1.0.0.0</span>
     </footer>
   </div>
 
   <div class="sheet-backdrop" id="sheet" hidden>
     <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheetTitle">
       <div class="sheet-head">
-        <span id="sheetTitle">添加同步项</span>
-        <button class="icon-btn small" id="sheetClose" aria-label="关闭">
+        <span id="sheetTitle" data-i18n="添加同步项">添加同步项</span>
+        <button class="icon-btn small" id="sheetClose" aria-label="关闭" data-i18n-aria="关闭">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" /></svg>
         </button>
       </div>
-      <p class="sheet-desc">选择这台电脑在配对中的角色：</p>
+      <p class="sheet-desc" data-i18n="选择这台电脑在配对中的角色：">选择这台电脑在配对中的角色：</p>
       <button class="role-card" id="roleConnect">
-        <span class="role-title">添加目标端</span>
-        <span class="role-desc">这台电脑主动连接另一台设备，并选择要同步的目录。</span>
+        <span class="role-title" data-i18n="添加目标端">添加目标端</span>
+        <span class="role-desc" data-i18n="这台电脑主动连接另一台设备，并选择要同步的目录。">这台电脑主动连接另一台设备，并选择要同步的目录。</span>
       </button>
       <button class="role-card" id="roleTarget">
-        <span class="role-title">进入连接模式</span>
-        <span class="role-desc">这台电脑等待对方添加，显示 4 位校验码配合完成配对。</span>
+        <span class="role-title" data-i18n="进入连接模式">进入连接模式</span>
+        <span class="role-desc" data-i18n="这台电脑等待对方添加，显示 4 位校验码配合完成配对。">这台电脑等待对方添加，显示 4 位校验码配合完成配对。</span>
       </button>
     </div>
   </div>
@@ -77,11 +82,11 @@
   <div class="wizard-backdrop" id="wizard" hidden>
     <div class="wizard">
       <header class="wizard-head" data-tauri-drag-region>
-        <button class="icon-btn" id="wizardBack" aria-label="上一步">
+        <button class="icon-btn" id="wizardBack" aria-label="上一步" data-i18n-aria="上一步">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 6l-6 6 6 6" /></svg>
         </button>
-        <span class="wizard-title" id="wizardTitle">添加同步项</span>
-        <button class="icon-btn" id="wizardClose" aria-label="关闭">
+        <span class="wizard-title" id="wizardTitle" data-i18n="添加同步项">添加同步项</span>
+        <button class="icon-btn" id="wizardClose" aria-label="关闭" data-i18n-aria="关闭">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" /></svg>
         </button>
       </header>
@@ -90,13 +95,62 @@
     </div>
   </div>
 
+  <div class="settings-view" id="settingsView" hidden>
+    <header class="wizard-head" data-tauri-drag-region>
+      <button class="icon-btn" id="settingsBack" aria-label="返回" data-i18n-aria="返回">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 6l-6 6 6 6" /></svg>
+      </button>
+      <span class="wizard-title" data-i18n="设置">设置</span>
+      <span class="icon-btn" aria-hidden="true"></span>
+    </header>
+    <div class="settings-body">
+      <div class="settings-section-title" data-i18n="常规">常规</div>
+      <div class="settings-row">
+        <div class="settings-text">
+          <div class="settings-label" data-i18n="开机自启动">开机自启动</div>
+          <div class="settings-desc" data-i18n="登录系统后自动在后台运行">登录系统后自动在后台运行</div>
+        </div>
+        <button class="switch" id="autostartSwitch" role="switch" aria-checked="true" aria-label="开机自启动" data-i18n-aria="开机自启动">
+          <span class="switch-thumb"></span>
+        </button>
+      </div>
+      <div class="settings-row">
+        <div class="settings-text">
+          <div class="settings-label" data-i18n="语言">语言</div>
+          <div class="settings-desc" data-i18n="界面和系统通知的显示语言">界面和系统通知的显示语言</div>
+        </div>
+        <div class="lang-dropdown" id="langDropdown">
+          <button class="lang-trigger" id="langTrigger" type="button" aria-haspopup="listbox" aria-expanded="false" aria-label="语言" data-i18n-aria="语言">
+            <span id="langValue">简体中文</span>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6" /></svg>
+          </button>
+          <div class="lang-menu" id="langMenu" role="listbox" hidden>
+            <button class="lang-option" type="button" role="option" data-value="zh-CN">简体中文</button>
+            <button class="lang-option" type="button" role="option" data-value="en-US">English</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="settings-section-title spaced" data-i18n="通知">通知</div>
+      <div class="settings-row">
+        <div class="settings-text">
+          <div class="settings-label" data-i18n="系统通知">系统通知</div>
+          <div class="settings-desc" data-i18n="连接设备并开始同步时发送系统通知">连接设备并开始同步时发送系统通知</div>
+        </div>
+        <button class="switch" id="notificationsSwitch" role="switch" aria-checked="true" aria-label="系统通知" data-i18n-aria="系统通知">
+          <span class="switch-thumb"></span>
+        </button>
+      </div>
+    </div>
+  </div>
+
   <div class="confirm-backdrop" id="confirm" hidden>
     <div class="confirm-box" role="alertdialog" aria-modal="true" aria-labelledby="confirmTitle">
       <div class="confirm-title" id="confirmTitle"></div>
       <div class="confirm-desc" id="confirmDesc"></div>
       <div class="confirm-actions">
-        <button class="btn ghost" id="confirmCancel">取消</button>
-        <button class="btn danger" id="confirmOk">删除</button>
+        <button class="btn ghost" id="confirmCancel" data-i18n="取消">取消</button>
+        <button class="btn danger" id="confirmOk" data-i18n="删除">删除</button>
       </div>
     </div>
   </div>

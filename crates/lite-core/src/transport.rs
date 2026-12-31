@@ -24,6 +24,10 @@ use crate::protocol::{decode_frame, encode_frame, WireMessage, MAX_FRAME_SIZE};
 pub type ClientStream = StreamOwned<ClientConnection, TcpStream>;
 pub type ServerStream = StreamOwned<ServerConnection, TcpStream>;
 
+/// 握手完成后的连接空闲超时；配对向导期间用户浏览目录可能停顿较久，
+/// 不能沿用握手阶段的几秒超时，否则服务端会提前断开连接。
+const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
 fn ensure_crypto_provider() {
     static INIT: Once = Once::new();
     INIT.call_once(|| {
@@ -140,6 +144,8 @@ pub fn connect(
         .conn
         .complete_io(&mut stream.sock)
         .map_err(|err| Error::Protocol(format!("TLS 握手失败: {err}")))?;
+    stream.sock.set_read_timeout(Some(IDLE_TIMEOUT))?;
+    stream.sock.set_write_timeout(Some(IDLE_TIMEOUT))?;
     Ok(stream)
 }
 
@@ -161,6 +167,8 @@ pub fn accept(
         .conn
         .complete_io(&mut stream.sock)
         .map_err(|err| Error::Protocol(format!("TLS 握手失败: {err}")))?;
+    stream.sock.set_read_timeout(Some(IDLE_TIMEOUT))?;
+    stream.sock.set_write_timeout(Some(IDLE_TIMEOUT))?;
     Ok(stream)
 }
 

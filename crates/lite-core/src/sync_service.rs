@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Serialize;
 
-use crate::config::{Config, ConfigPaths, SyncItemConfig};
-use crate::engine::SyncEngine;
+use crate::config::{Config, ConfigPaths, PeerConfig, SyncItemConfig};
+use crate::engine::{is_dir_path, SyncEngine};
 use crate::error::{Error, Result};
 use crate::identity::DeviceIdentity;
 use crate::logging::Logger;
@@ -202,7 +202,58 @@ fn item_for_peer<'a>(
     if item.peer_id != peer_device_id {
         return Err(Error::Protocol("同步项不属于当前设备".into()));
     }
+    if item.deleted {
+        return Err(Error::Protocol("同步项已删除".into()));
+    }
     Ok(item)
+}
+
+fn remove_state_db(paths: &ConfigPaths, item_id: &str) {
+    let db = paths.state_db(item_id);
+    let _ = fs::remove_file(&db);
+    let _ = fs::remove_file(db.with_file_name(format!("{item_id}.db-wal")));
+    let _ = fs::remove_file(db.with_file_name(format!("{item_id}.db-shm")));
+}
+
+fn connect_sync_peer(
+    config: &Config,
+    identity: &DeviceIdentity,
+    peer: &PeerConfig,
+) -> Result<ClientStream> {
+    let addr: SocketAddr = format!("{}:{}", peer.host, peer.port)
+        .parse()
+        .map_err(|_| Error::Config("目标端地址无效".into()))?;
+    let mut stream = transport::connect(addr, &peer.fingerprint, Duration::from_secs(5))?;
+    transport::write_frame(
+        &mut stream,
+        &WireMessage::hello(
+            config.device_id.clone(),
+            config.device_name.clone(),
+            identity.fingerprint().to_string(),
+            false,
+            config.listen_port,
+        ),
+    )?;
+    let ack = transport::read_frame(&mut stream)?;
+    ack.validate_hello()?;
+    let WireMessage::HelloAck {
+        accepted,
+        fingerprint,
+        ..
+    } = ack
+    else {
+        return Err(Error::Protocol("期望 HelloAck 消息".into()));
+    };
+    if !accepted {
+        return Err(Error::Pairing("目标端拒绝同步连接".into()));
+    }
+    if !fingerprint
+        .trim()
+        .eq_ignore_ascii_case(peer.fingerprint.trim())
+    {
+        return Err(Error::Pairing("目标端证书指纹与配对记录不一致".into()));
+    }
+    Ok(stream)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -228,7 +279,7 @@ fn handle_sync_connection(
         return Err(Error::Protocol("期望 Hello 消息".into()));
     };
 
-    let config = Config::load_or_create(config_path)?;
+    let mut config = Config::load_or_create(config_path)?;
     let Some(peer) = config.peer(&peer_device_id) else {
         transport::write_frame(
             &mut stream,
@@ -412,6 +463,38 @@ fn handle_sync_connection(
                     }
                 }
             }
+            WireMessage::CreateDirRequest { item_id, path } => {
+                let result = (|| -> Result<()> {
+                    let item = item_for_peer(&config, &item_id, &peer_device_id)?;
+                    let engine = open_engine(item, paths)?;
+                    status.set_syncing(&item_id);
+                    engine.create_dir_and_mark(&path)?;
+                    Ok(())
+                })();
+                match result {
+                    Ok(()) => {
+                        transport::write_frame(
+                            &mut stream,
+                            &WireMessage::CreateDirResult {
+                                ok: true,
+                                message: String::new(),
+                            },
+                        )?;
+                        status.set(&item_id, SyncState::Synced, "");
+                        logger.info("sync", format!("创建目录 {path}"));
+                    }
+                    Err(err) => {
+                        transport::write_frame(
+                            &mut stream,
+                            &WireMessage::CreateDirResult {
+                                ok: false,
+                                message: err.to_string(),
+                            },
+                        )?;
+                        status.set(&item_id, SyncState::Error, err.to_string());
+                    }
+                }
+            }
             WireMessage::DownloadRequest { item_id, path } => {
                 let item = match item_for_peer(&config, &item_id, &peer_device_id) {
                     Ok(item) => item,
@@ -529,6 +612,45 @@ fn handle_sync_connection(
                     }
                 }
             }
+            WireMessage::DeleteItemRequest { item_id } => {
+                let result = (|| -> Result<()> {
+                    let owner = config.sync_item(&item_id).map(|item| item.peer_id.clone());
+                    if let Some(owner) = owner {
+                        if owner != peer_device_id {
+                            return Err(Error::Protocol("同步项不属于当前设备".into()));
+                        }
+                        config.remove_sync_item(&item_id);
+                        if !config.sync_items.iter().any(|other| other.peer_id == owner) {
+                            config.remove_peer(&owner);
+                        }
+                        config.save(config_path)?;
+                    }
+                    remove_state_db(paths, &item_id);
+                    status.remove(&item_id);
+                    Ok(())
+                })();
+                match result {
+                    Ok(()) => {
+                        transport::write_frame(
+                            &mut stream,
+                            &WireMessage::DeleteItemResult {
+                                ok: true,
+                                message: String::new(),
+                            },
+                        )?;
+                        logger.info("sync", format!("已按对端请求删除同步项 {item_id}"));
+                    }
+                    Err(err) => {
+                        transport::write_frame(
+                            &mut stream,
+                            &WireMessage::DeleteItemResult {
+                                ok: false,
+                                message: err.to_string(),
+                            },
+                        )?;
+                    }
+                }
+            }
             _ => {
                 transport::write_frame(
                     &mut stream,
@@ -557,6 +679,26 @@ pub fn sync_item_once(
     identity: &DeviceIdentity,
     item: &SyncItemConfig,
 ) -> Result<SyncOutcome> {
+    sync_item_once_inner(config, paths, identity, item, None)
+}
+
+fn sync_item_once_with_status(
+    config: &Config,
+    paths: &ConfigPaths,
+    identity: &DeviceIdentity,
+    item: &SyncItemConfig,
+    status: &SyncStatusStore,
+) -> Result<SyncOutcome> {
+    sync_item_once_inner(config, paths, identity, item, Some(status))
+}
+
+fn sync_item_once_inner(
+    config: &Config,
+    paths: &ConfigPaths,
+    identity: &DeviceIdentity,
+    item: &SyncItemConfig,
+    status: Option<&SyncStatusStore>,
+) -> Result<SyncOutcome> {
     item.validate()?;
     let peer = config
         .peer(&item.peer_id)
@@ -564,38 +706,10 @@ pub fn sync_item_once(
     let mut engine = open_engine(item, paths)?;
     engine.scan_and_update_state()?;
 
-    let addr: SocketAddr = format!("{}:{}", peer.host, peer.port)
-        .parse()
-        .map_err(|_| Error::Config("目标端地址无效".into()))?;
-    let mut stream = transport::connect(addr, &peer.fingerprint, Duration::from_secs(5))?;
-    transport::write_frame(
-        &mut stream,
-        &WireMessage::hello(
-            config.device_id.clone(),
-            config.device_name.clone(),
-            identity.fingerprint().to_string(),
-            false,
-            config.listen_port,
-        ),
-    )?;
-    let ack = transport::read_frame(&mut stream)?;
-    ack.validate_hello()?;
-    let WireMessage::HelloAck {
-        accepted,
-        fingerprint,
-        ..
-    } = ack
-    else {
-        return Err(Error::Protocol("期望 HelloAck 消息".into()));
-    };
-    if !accepted {
-        return Err(Error::Pairing("目标端拒绝同步连接".into()));
-    }
-    if !fingerprint
-        .trim()
-        .eq_ignore_ascii_case(peer.fingerprint.trim())
-    {
-        return Err(Error::Pairing("目标端证书指纹与配对记录不一致".into()));
+    let mut stream = connect_sync_peer(config, identity, peer)?;
+    // 只有真正建立连接后才进入「同步中」，避免对端离线时在同步中/未连接之间闪烁
+    if let Some(status) = status {
+        status.set_syncing(&item.id);
     }
 
     transport::write_frame(
@@ -629,11 +743,20 @@ pub fn sync_item_once(
     for action in actions {
         match action {
             Action::Upload { path } => {
-                upload_file(&mut engine, &mut stream, &item.id, &path)?;
+                if is_dir_path(&path) {
+                    create_remote_dir(&mut stream, &item.id, &path)?;
+                    engine.mark_dir_synced_now(&path)?;
+                } else {
+                    upload_file(&mut engine, &mut stream, &item.id, &path)?;
+                }
                 outcome.uploaded += 1;
             }
             Action::Download { path } => {
-                download_file(&mut engine, &mut stream, &item.id, &path)?;
+                if is_dir_path(&path) {
+                    engine.create_dir_and_mark(&path)?;
+                } else {
+                    download_file(&mut engine, &mut stream, &item.id, &path)?;
+                }
                 outcome.downloaded += 1;
             }
             Action::DeleteRemote { path } => {
@@ -647,12 +770,85 @@ pub fn sync_item_once(
                 outcome.deleted += 1;
             }
             Action::Conflict { path } => {
+                // 目录标记没有内容冲突，跳过让下一轮按最新目录状态重新对账
+                if is_dir_path(&path) {
+                    continue;
+                }
                 resolve_conflict(&mut engine, &mut stream, &item.id, &path)?;
                 outcome.conflicts += 1;
             }
         }
     }
     Ok(outcome)
+}
+
+fn remove_tombstone_file(paths: &ConfigPaths, item_id: &str) -> Result<()> {
+    let mut config = Config::load_or_create(&paths.config_file)?;
+    if let Some(owner) = config.sync_item(item_id).map(|item| item.peer_id.clone()) {
+        config.remove_sync_item(item_id);
+        if !config.sync_items.iter().any(|other| other.peer_id == owner) {
+            config.remove_peer(&owner);
+        }
+        config.save(&paths.config_file)?;
+    }
+    Ok(())
+}
+
+/// 将本地删除墓碑同步给目标端；目标端离线时保留墓碑，稍后重试。
+pub fn propagate_item_deletion(
+    config: &Config,
+    paths: &ConfigPaths,
+    identity: &DeviceIdentity,
+    item: &SyncItemConfig,
+) -> Result<()> {
+    let Some(peer) = config.peer(&item.peer_id) else {
+        remove_tombstone_file(paths, &item.id)?;
+        remove_state_db(paths, &item.id);
+        return Ok(());
+    };
+    let mut stream = connect_sync_peer(config, identity, peer)?;
+    transport::write_frame(
+        &mut stream,
+        &WireMessage::DeleteItemRequest {
+            item_id: item.id.clone(),
+        },
+    )?;
+    match transport::read_frame(&mut stream)? {
+        WireMessage::DeleteItemResult { ok: true, .. } => {
+            remove_tombstone_file(paths, &item.id)?;
+            remove_state_db(paths, &item.id);
+            Ok(())
+        }
+        WireMessage::DeleteItemResult { ok: false, message } => {
+            Err(Error::Protocol(if message.is_empty() {
+                "目标端删除同步项失败".into()
+            } else {
+                message
+            }))
+        }
+        other => Err(Error::Protocol(format!("未知响应: {other:?}"))),
+    }
+}
+
+fn create_remote_dir(stream: &mut ClientStream, item_id: &str, path: &str) -> Result<()> {
+    transport::write_frame(
+        stream,
+        &WireMessage::CreateDirRequest {
+            item_id: item_id.to_string(),
+            path: path.to_string(),
+        },
+    )?;
+    match transport::read_frame(stream)? {
+        WireMessage::CreateDirResult { ok: true, .. } => Ok(()),
+        WireMessage::CreateDirResult { ok: false, message } => {
+            Err(Error::Protocol(if message.is_empty() {
+                "目标端创建目录失败".into()
+            } else {
+                message
+            }))
+        }
+        other => Err(Error::Protocol(format!("未知响应: {other:?}"))),
+    }
 }
 
 fn upload_file(
@@ -843,7 +1039,7 @@ impl SyncScheduler {
                     let wanted: HashSet<PathBuf> = config
                         .sync_items
                         .iter()
-                        .filter(|item| item.enabled)
+                        .filter(|item| item.enabled && !item.deleted)
                         .map(|item| item.local_path.clone())
                         .collect();
                     watchers.retain(|path, _| {
@@ -890,6 +1086,20 @@ impl SyncScheduler {
                         if stop_thread.load(Ordering::Relaxed) {
                             break;
                         }
+                        if item.deleted {
+                            // 删除墓碑不受主动端设备 ID 顺序限制，双端都会尝试通知对端
+                            if config.peer(&item.peer_id).is_none() {
+                                let _ = remove_tombstone_file(&paths, &item.id);
+                                status.remove(&item.id);
+                                continue;
+                            }
+                            if propagate_item_deletion(&config, &paths, &identity, item).is_ok() {
+                                scheduler_logger
+                                    .info("sync", format!("已同步删除同步项 {}", item.id));
+                                status.remove(&item.id);
+                            }
+                            continue;
+                        }
                         if !item.enabled {
                             continue;
                         }
@@ -898,11 +1108,17 @@ impl SyncScheduler {
                             continue;
                         };
                         if config.device_id.as_str() >= peer.device_id.as_str() {
-                            // 被动端等待对端连接；连接期间状态由 SyncServer 更新
+                            // 被动端等待对端连接；若长时间没有对端同步请求，说明对端已离线
+                            let current = status.get(&item.id);
+                            if current.state == SyncState::Synced
+                                && now_unix() - current.last_sync.unwrap_or(0) >= OFFLINE_AFTER_SECS
+                            {
+                                status.set(&item.id, SyncState::Disconnected, "目标端未连接");
+                            }
                             continue;
                         }
-                        status.set_syncing(&item.id);
-                        match sync_item_once(&config, &paths, &identity, item) {
+                        let previous_state = status.get(&item.id).state;
+                        match sync_item_once_with_status(&config, &paths, &identity, item, &status) {
                             Ok(outcome) => {
                                 if outcome.uploaded
                                     + outcome.downloaded
@@ -925,9 +1141,23 @@ impl SyncScheduler {
                                 status.set(&item.id, SyncState::Synced, "");
                             }
                             Err(err) => {
-                                scheduler_logger
-                                    .error("sync", format!("同步项 {} 失败: {err}", item.id));
-                                status.set(&item.id, SyncState::Error, err.to_string());
+                                if is_offline_error(&err) {
+                                    if previous_state != SyncState::Disconnected {
+                                        scheduler_logger.info(
+                                            "sync",
+                                            format!("同步项 {} 目标端未连接", item.id),
+                                        );
+                                        status.set(
+                                            &item.id,
+                                            SyncState::Disconnected,
+                                            "目标端未连接",
+                                        );
+                                    }
+                                } else {
+                                    scheduler_logger
+                                        .error("sync", format!("同步项 {} 失败: {err}", item.id));
+                                    status.set(&item.id, SyncState::Error, err.to_string());
+                                }
                             }
                         }
                     }
@@ -956,6 +1186,28 @@ impl SyncScheduler {
 impl Drop for SyncScheduler {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+/// 被动端超过这个时间没有收到主动端的同步请求，就认为对端已离线。
+const OFFLINE_AFTER_SECS: i64 = 8;
+
+fn is_offline_error(err: &Error) -> bool {
+    match err {
+        Error::Io(io) => {
+            matches!(
+                io.kind(),
+                std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::NotConnected
+            ) || matches!(
+                io.raw_os_error(),
+                Some(10051 | 10053 | 10054 | 10060 | 10061 | 10064 | 10065)
+            )
+        }
+        _ => false,
     }
 }
 
@@ -994,6 +1246,7 @@ mod tests {
             mode: SyncMode::TwoWay,
             direction: None,
             enabled: true,
+            deleted: false,
         }
     }
 

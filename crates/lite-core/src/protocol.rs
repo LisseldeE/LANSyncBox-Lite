@@ -67,6 +67,9 @@ pub enum WireMessage {
         pairing: bool,
         #[serde(default)]
         listen_port: u16,
+        /// 已通过校验码配对后用于恢复连接的会话令牌。
+        #[serde(default)]
+        resume_token: Option<String>,
     },
     HelloAck {
         protocol_id: String,
@@ -84,6 +87,9 @@ pub enum WireMessage {
     PairResponse {
         ok: bool,
         message: String,
+        /// 配对成功后签发的会话令牌，用于后续目录浏览/创建同步项时恢复连接。
+        #[serde(default)]
+        session_token: Option<String>,
     },
     ListDirsRequest {
         path: String,
@@ -126,6 +132,15 @@ pub enum WireMessage {
         ok: bool,
         message: String,
     },
+    /// 在目标端创建空目录。
+    CreateDirRequest {
+        item_id: String,
+        path: String,
+    },
+    CreateDirResult {
+        ok: bool,
+        message: String,
+    },
     /// 下载：DownloadRequest -> DownloadStart -> 原始字节流 -> DownloadAck
     DownloadRequest {
         item_id: String,
@@ -146,6 +161,14 @@ pub enum WireMessage {
         path: String,
     },
     DeleteResult {
+        ok: bool,
+        message: String,
+    },
+    /// 删除整个同步项（双端配置同步移除）。
+    DeleteItemRequest {
+        item_id: String,
+    },
+    DeleteItemResult {
         ok: bool,
         message: String,
     },
@@ -191,6 +214,28 @@ impl WireMessage {
             fingerprint: fingerprint.into(),
             pairing,
             listen_port,
+            resume_token: None,
+        }
+    }
+
+    /// 使用配对会话令牌恢复连接（无需再次输入校验码）。
+    pub fn hello_resume(
+        device_id: impl Into<String>,
+        name: impl Into<String>,
+        fingerprint: impl Into<String>,
+        pairing: bool,
+        listen_port: u16,
+        resume_token: impl Into<String>,
+    ) -> Self {
+        WireMessage::Hello {
+            protocol_id: PROTOCOL_ID.to_string(),
+            protocol_version: PROTOCOL_VERSION,
+            device_id: device_id.into(),
+            name: name.into(),
+            fingerprint: fingerprint.into(),
+            pairing,
+            listen_port,
+            resume_token: Some(resume_token.into()),
         }
     }
 
@@ -310,6 +355,7 @@ mod tests {
             fingerprint: String::new(),
             pairing: false,
             listen_port: 0,
+            resume_token: None,
         };
         assert!(standard.validate_hello().is_err());
     }

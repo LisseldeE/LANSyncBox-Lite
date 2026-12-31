@@ -84,6 +84,9 @@ pub struct SyncItemConfig {
     pub mode: SyncMode,
     pub direction: Option<MirrorDirection>,
     pub enabled: bool,
+    /// 删除墓碑：本端已删除但尚未通知目标端，调度器会继续尝试同步删除。
+    #[serde(default)]
+    pub deleted: bool,
 }
 
 impl SyncItemConfig {
@@ -111,8 +114,22 @@ pub struct Config {
     pub device_name: String,
     pub listen_port: u16,
     pub autostart: bool,
+    /// 是否启用系统通知（默认开启）。
+    #[serde(default = "default_true")]
+    pub notifications: bool,
+    /// 界面与通知语言：zh-CN 或 en-US。
+    #[serde(default = "default_language")]
+    pub language: String,
     pub peers: Vec<PeerConfig>,
     pub sync_items: Vec<SyncItemConfig>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_language() -> String {
+    "zh-CN".to_string()
 }
 
 impl Default for Config {
@@ -122,6 +139,8 @@ impl Default for Config {
             device_name: default_device_name(),
             listen_port: DEFAULT_TCP_PORT,
             autostart: true,
+            notifications: true,
+            language: default_language(),
             peers: Vec::new(),
             sync_items: Vec::new(),
         }
@@ -208,6 +227,8 @@ impl Config {
         out.push_str(&format!("name={}\n", self.device_name));
         out.push_str(&format!("listen_port={}\n", self.listen_port));
         out.push_str(&format!("autostart={}\n", self.autostart));
+        out.push_str(&format!("notifications={}\n", self.notifications));
+        out.push_str(&format!("language={}\n", self.language));
 
         let mut peers: Vec<&PeerConfig> = self.peers.iter().collect();
         peers.sort_by(|a, b| a.device_id.cmp(&b.device_id));
@@ -231,6 +252,9 @@ impl Config {
                 out.push_str(&format!("direction={}\n", direction.as_str()));
             }
             out.push_str(&format!("enabled={}\n", item.enabled));
+            if item.deleted {
+                out.push_str("deleted=true\n");
+            }
         }
         out
     }
@@ -240,6 +264,8 @@ impl Config {
         let mut device_name = None;
         let mut listen_port = DEFAULT_TCP_PORT;
         let mut autostart = true;
+        let mut notifications = true;
+        let mut language = default_language();
         let mut peers = Vec::new();
         let mut sync_items = Vec::new();
 
@@ -285,6 +311,7 @@ impl Config {
                     mode,
                     direction,
                     enabled: get("enabled").map(parse_bool).transpose()?.unwrap_or(true),
+                    deleted: get("deleted").map(parse_bool).transpose()?.unwrap_or(false),
                 };
                 item.validate()?;
                 sync_items.push(item);
@@ -321,6 +348,8 @@ impl Config {
                             .map_err(|_| Error::Config("监听端口无效".into()))?;
                     }
                     "autostart" => autostart = parse_bool(&value)?,
+                    "notifications" => notifications = parse_bool(&value)?,
+                    "language" => language = value.trim().to_string(),
                     _ => {}
                 }
             } else {
@@ -334,6 +363,8 @@ impl Config {
             device_name: device_name.unwrap_or_else(default_device_name),
             listen_port,
             autostart,
+            notifications,
+            language,
             peers,
             sync_items,
         };
@@ -441,6 +472,7 @@ mod tests {
                 mode: SyncMode::Mirror,
                 direction: Some(MirrorDirection::LocalToRemote),
                 enabled: true,
+                deleted: false,
             })
             .unwrap();
         config.save(&path).unwrap();
@@ -460,6 +492,8 @@ mod tests {
         assert!(path.exists());
         assert_eq!(config.listen_port, DEFAULT_TCP_PORT);
         assert!(config.autostart);
+        assert!(config.notifications);
+        assert_eq!(config.language, "zh-CN");
         assert!(!config.device_id.is_empty());
     }
 
@@ -473,6 +507,7 @@ mod tests {
             mode: SyncMode::Mirror,
             direction: None,
             enabled: true,
+            deleted: false,
         };
         assert!(item.validate().is_err());
     }

@@ -10,6 +10,7 @@ authors.workspace = true
 base64 = "0.22"
 dirs = "5"
 hex = "0.4"
+if-addrs = "0.13"
 notify = "7"
 rand = "0.8"
 rcgen = "0.13"

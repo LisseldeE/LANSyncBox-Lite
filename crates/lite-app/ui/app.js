@@ -4,9 +4,163 @@
 
 const invoke = (cmd, args) => window.__TAURI__.core.invoke(cmd, args);
 
+// 禁用 WebView 默认右键菜单（打印、另存为等浏览器菜单项）
+window.addEventListener("contextmenu", (event) => event.preventDefault());
+
 const $ = (id) => document.getElementById(id);
 let toastTimer = null;
 let pollTimer = null;
+let currentLang = "zh-CN";
+
+// 以中文原文为键的英文翻译表，切换语言时按需替换
+const EN = {
+  "收起": "Collapse",
+  "正在读取设备信息…": "Loading device info…",
+  "读取设备信息失败": "Failed to load device info",
+  "设备证书指纹": "Device certificate fingerprint",
+  "同步项": "Sync items",
+  "添加同步项": "Add sync item",
+  "立即同步": "Sync now",
+  "日志": "Logs",
+  "设置": "Settings",
+  "关闭": "Close",
+  "选择这台电脑在配对中的角色：": "Choose this computer's role in pairing:",
+  "添加目标端": "Add target",
+  "这台电脑主动连接另一台设备，并选择要同步的目录。": "This computer connects to another device and chooses folders to sync.",
+  "进入连接模式": "Connection mode",
+  "这台电脑等待对方添加，显示 4 位校验码配合完成配对。": "This computer waits to be added and shows a 4-digit code to finish pairing.",
+  "上一步": "Back",
+  "返回": "Back",
+  "常规": "General",
+  "开机自启动": "Launch at startup",
+  "登录系统后自动在后台运行": "Run in the background after signing in",
+  "语言": "Language",
+  "界面和系统通知的显示语言": "Display language for the UI and system notifications",
+  "通知": "Notifications",
+  "系统通知": "System notifications",
+  "连接设备并开始同步时发送系统通知": "Send a system notification when a device connects and sync starts",
+  "取消": "Cancel",
+  "删除": "Delete",
+  "未命名设备": "Unnamed device",
+  "本机：": "Local: ",
+  "目标：": "Remote: ",
+  "暂停": "Pause",
+  "启用": "Enable",
+  "已停用": "Disabled",
+  "未连接": "Disconnected",
+  "同步中": "Syncing",
+  "已同步": "Synced",
+  "同步异常": "Sync error",
+  "还没有同步项": "No sync items yet",
+  "点击右上角「添加同步项」，配对设备并选择要同步或镜像的目录。": "Click “Add sync item” in the top-right corner to pair a device and choose folders to sync or mirror.",
+  "端口": "Port",
+  "指纹": "Fingerprint",
+  "同步项已暂停": "Sync item paused",
+  "同步项已启用": "Sync item enabled",
+  "删除同步项": "Delete sync item",
+  "将从本机和「{name}」同时移除该同步项并清理同步状态；目标端离线时会在其上线后自动移除。不会删除两端目录中的文件。": "This removes the sync item from both this computer and “{name}” and clears its sync state. If the target is offline, it will be removed when it comes back online. Files in either folder are not deleted.",
+  "同步项已删除": "Sync item deleted",
+  "双向": "Two-way",
+  "镜像 · 目标端到本机": "Mirror · Target to local",
+  "镜像 · 本机到目标端": "Mirror · Local to target",
+  "目标端 → 本机": "Target → Local",
+  "本机 → 目标端": "Local → Target",
+  "输入校验码": "Enter code",
+  "同步方式": "Sync mode",
+  "本地目录": "Local folder",
+  "目标端目录": "Target folder",
+  "确认同步项": "Confirm sync item",
+  "请让另一台电脑选择「添加目标端」，搜索到本机后输入下面的 4 位校验码。": "On the other computer, choose “Add target”, find this device, and enter the 4-digit code below.",
+  "校验码仅在本次连接模式期间有效，关闭后立即失效。": "The code is valid only during this connection session and expires when closed.",
+  "本机：{name}\n端口：{port}": "Local: {name}\nPort: {port}",
+  "结束连接模式": "End connection mode",
+  "同步项已写入，正在返回主界面…": "Sync item saved, returning to the main screen…",
+  "已与「{name}」配对，等待对方完成配置…": "Paired with “{name}”, waiting for the other device to finish setup…",
+  "等待连接端输入校验码…": "Waiting for the other device to enter the code…",
+  "同步项已添加": "Sync item added",
+  "确保另一台电脑已选择「进入连接模式」，然后从下面的列表中选择它。": "Make sure the other computer is in “Connection mode”, then select it from the list below.",
+  "正在搜索局域网内的设备…": "Searching for devices on the local network…",
+  "搜索中…": "Searching…",
+  "未找到设备": "No devices found",
+  "请确认两台电脑在同一局域网，且目标端已经进入连接模式。": "Make sure both computers are on the same local network and the target is in connection mode.",
+  "指纹 {fp}…": "Fingerprint {fp}…",
+  "重新搜索": "Search again",
+  "正在连接「{name}」({host})。请输入目标端屏幕上显示的 4 位校验码。": "Connecting to “{name}” ({host}). Enter the 4-digit code shown on the target screen.",
+  "连接中…": "Connecting…",
+  "连接": "Connect",
+  "选择两个目录之间的同步方式。": "Choose how the two folders should sync.",
+  "双向同步": "Two-way sync",
+  "两边修改都会同步到另一边": "Changes on either side are synced to the other",
+  "镜像同步": "Mirror sync",
+  "按指定方向单向同步": "One-way sync in a chosen direction",
+  "镜像模式下，目标端多出的文件会被删除，请确认方向。": "In mirror mode, extra files on the target will be deleted. Please confirm the direction.",
+  "本机 → 目标端（本机为准）": "Local → Target (local is source of truth)",
+  "目标端 → 本机（目标端为准）": "Target → Local (target is source of truth)",
+  "下一步": "Next",
+  "选择本机上要同步或镜像的文件夹。": "Choose the local folder to sync or mirror.",
+  "尚未选择目录": "No folder selected",
+  "重新选择文件夹": "Choose another folder",
+  "选择文件夹": "Choose folder",
+  "浏览目标端目录，选择要同步的目标文件夹。": "Browse the target folder and choose where to sync.",
+  "正在读取目标端目录…": "Reading target folders…",
+  "选择当前目录": "Use this folder",
+  "重试": "Retry",
+  "上一级": "Parent folder",
+  "此目录下没有子文件夹。": "No subfolders in this directory.",
+  "此目录下另有 {n} 个文件；同步项只选择文件夹。": "There are also {n} files here; a sync item only selects folders.",
+  "确认无误后点击完成，两端会同时写入同步项。": "Click Finish to write this sync item on both devices.",
+  "目标端": "Target",
+  "未知设备": "Unknown device",
+  "正在写入…": "Saving…",
+  "完成": "Finish",
+  "已触发同步": "Sync triggered",
+  "已开启开机自启": "Launch at startup enabled",
+  "已关闭开机自启": "Launch at startup disabled",
+  "已开启系统通知": "System notifications enabled",
+  "已关闭系统通知": "System notifications disabled",
+  "语言已切换": "Language changed",
+};
+
+function t(key, vars) {
+  let text = currentLang === "en-US" ? (EN[key] ?? key) : key;
+  if (vars) {
+    for (const [name, value] of Object.entries(vars)) {
+      text = text.replaceAll("{" + name + "}", String(value));
+    }
+  }
+  return text;
+}
+
+function applyStaticLanguage() {
+  document.documentElement.lang = currentLang;
+  document.querySelectorAll("[data-i18n]").forEach((node) => {
+    node.textContent = t(node.dataset.i18n);
+  });
+  document.querySelectorAll("[data-i18n-title]").forEach((node) => {
+    node.title = t(node.dataset.i18nTitle);
+  });
+  document.querySelectorAll("[data-i18n-aria]").forEach((node) => {
+    node.setAttribute("aria-label", t(node.dataset.i18nAria));
+  });
+  updateLanguageControl();
+}
+
+function updateLanguageControl() {
+  const value = $("langValue");
+  if (value) value.textContent = currentLang === "en-US" ? "English" : "简体中文";
+  document.querySelectorAll(".lang-option").forEach((option) => {
+    const selected = option.dataset.value === currentLang;
+    option.classList.toggle("selected", selected);
+    option.setAttribute("aria-selected", selected ? "true" : "false");
+  });
+}
+
+function closeLanguageMenu() {
+  const menu = $("langMenu");
+  const trigger = $("langTrigger");
+  if (menu) menu.hidden = true;
+  if (trigger) trigger.setAttribute("aria-expanded", "false");
+}
 
 const INITIAL_STATE = {
   view: "dashboard",
@@ -33,6 +187,7 @@ const INITIAL_STATE = {
 };
 
 let state = { ...INITIAL_STATE };
+let lastDashboard = null;
 
 const WIZARD_TITLES = {
   target: "进入连接模式",
@@ -42,6 +197,14 @@ const WIZARD_TITLES = {
   local: "本地目录",
   remote: "目标端目录",
   confirm: "确认同步项",
+};
+
+const STATUS_LABELS = {
+  disabled: "已停用",
+  disconnected: "未连接",
+  syncing: "同步中",
+  synced: "已同步",
+  error: "同步异常",
 };
 
 function toast(message) {
@@ -86,76 +249,137 @@ function arrowIcon() {
 }
 
 function modeLabel(item) {
-  if (item.mode === "two_way") return "双向";
+  if (item.mode === "two_way") return t("双向");
   if (item.mode === "mirror") {
-    return item.direction === "remote_to_local" ? "镜像 · 目标端到本机" : "镜像 · 本机到目标端";
+    return t(item.direction === "remote_to_local" ? "镜像 · 目标端到本机" : "镜像 · 本机到目标端");
   }
   return item.mode;
 }
 
 function modeDescription() {
   if (state.mode === "mirror") {
-    return state.direction === "remote_to_local" ? "目标端 → 本机" : "本机 → 目标端";
+    return t(state.direction === "remote_to_local" ? "目标端 → 本机" : "本机 → 目标端");
   }
-  return "双向";
+  return t("双向");
+}
+
+function updateItemCard(card, item) {
+  card._item = item;
+  card.dataset.id = item.id;
+  card.querySelector(".item-peer").textContent = item.peer_name || t("未命名设备");
+  const statusEl = card.querySelector(".item-status");
+  const statusClass = item.status_code || (item.enabled ? "" : "off");
+  statusEl.className = "item-status" + (statusClass ? " " + statusClass : "");
+  const statusText = STATUS_LABELS[item.status_code] ? t(STATUS_LABELS[item.status_code]) : item.status;
+  statusEl.textContent = statusText;
+  statusEl.title = item.status_message || statusText;
+  card.querySelector(".item-local").textContent = t("本机：") + item.local_path;
+  card.querySelector(".item-remote").textContent = t("目标：") + item.remote_path;
+  card.querySelector(".tag-mode").textContent = modeLabel(item);
+  const disabledTag = card.querySelector(".tag-disabled");
+  disabledTag.textContent = t("已停用");
+  disabledTag.hidden = item.enabled;
+  card.querySelector(".action-toggle").textContent = item.enabled ? t("暂停") : t("启用");
+  card.querySelector(".action-delete").textContent = t("删除");
+}
+
+function createItemCard(item) {
+  const card = el("div", "item new");
+  card.addEventListener("animationend", () => card.classList.remove("new"), { once: true });
+
+  const top = el("div", "item-top");
+  top.append(el("div", "item-peer"), el("div", "item-status"));
+  card.append(top);
+
+  const path = el("div", "item-path");
+  path.append(el("span", "item-local"), el("span", "item-remote"));
+  card.append(path);
+
+  const foot = el("div", "item-foot");
+  foot.append(el("span", "tag tag-mode"), el("span", "tag tag-disabled", t("已停用")));
+  const actions = el("div", "item-actions");
+  actions.append(button(t("暂停"), "item-action action-toggle", (event) => {
+    event.stopPropagation();
+    if (card._item) toggleItem(card._item);
+  }));
+  actions.append(button(t("删除"), "item-action danger action-delete", (event) => {
+    event.stopPropagation();
+    if (card._item) askRemoveItem(card._item);
+  }));
+  foot.append(actions);
+  card.append(foot);
+  updateItemCard(card, item);
+  return card;
 }
 
 function renderItems(items) {
   const list = $("itemList");
-  clear(list);
   if (!items.length) {
-    const empty = el("div", "empty");
-    empty.append(
-      el("div", "empty-title", "还没有同步项"),
-      el("div", "empty-desc", "点击右上角「添加同步项」，配对设备并选择要同步或镜像的目录。")
-    );
-    list.append(empty);
+    let empty = list.querySelector(".empty");
+    if (!empty) {
+      clear(list);
+      empty = el("div", "empty");
+      empty.append(el("div", "empty-title"), el("div", "empty-desc"));
+      list.append(empty);
+    }
+    empty.querySelector(".empty-title").textContent = t("还没有同步项");
+    empty.querySelector(".empty-desc").textContent = t("点击右上角「添加同步项」，配对设备并选择要同步或镜像的目录。");
     return;
   }
+
+  const existing = new Map();
+  for (const card of list.querySelectorAll(".item")) {
+    existing.set(card.dataset.id, card);
+  }
+  const keep = new Set(items.map((item) => item.id));
+  for (const [id, card] of existing) {
+    if (!keep.has(id)) card.remove();
+  }
+  const empty = list.querySelector(".empty");
+  if (empty) empty.remove();
+
+  // 只就地更新已有卡片，只有新增同步项才播放进入动画，避免状态变化时整页跳动
   for (const item of items) {
-    const card = el("div", "item");
-    const top = el("div", "item-top");
-    top.append(el("div", "item-peer", item.peer_name || "未命名设备"));
-    const statusClass = item.status_code || (item.enabled ? "" : "off");
-    const statusEl = el("div", "item-status" + (statusClass ? " " + statusClass : ""), item.status);
-    statusEl.title = item.status_message || item.status;
-    top.append(statusEl);
-    card.append(top);
-
-    const path = el("div", "item-path");
-    path.append(el("span", "", "本机：" + item.local_path));
-    path.append(el("span", "", "目标：" + item.remote_path));
-    card.append(path);
-
-    const foot = el("div", "item-foot");
-    foot.append(el("span", "tag", modeLabel(item)));
-    if (!item.enabled) foot.append(el("span", "tag", "已停用"));
-    const actions = el("div", "item-actions");
-    actions.append(button(item.enabled ? "暂停" : "启用", "item-action", (event) => {
-      event.stopPropagation();
-      toggleItem(item);
-    }));
-    actions.append(button("删除", "item-action danger", (event) => {
-      event.stopPropagation();
-      askRemoveItem(item);
-    }));
-    foot.append(actions);
-    card.append(foot);
-    list.append(card);
+    const card = existing.get(item.id);
+    if (card) {
+      updateItemCard(card, item);
+      list.append(card);
+    } else {
+      list.append(createItemCard(item));
+    }
   }
 }
 
 function applyDashboard(data) {
-  $("appVersion").textContent = "Lite " + (data.version || "");
-  $("deviceName").textContent = data.device_name || "未命名设备";
-  $("listenPort").textContent = "端口 " + data.listen_port;
+  lastDashboard = data;
+  const nextLang = data.language === "en-US" ? "en-US" : "zh-CN";
+  const langChanged = nextLang !== currentLang;
+  currentLang = nextLang;
+  applyStaticLanguage();
+  $("appVersion").textContent = data.version || "";
+  $("deviceName").textContent = data.device_name || t("未命名设备");
+  $("listenPort").textContent = t("端口") + " " + data.listen_port;
   const fp = data.fingerprint || "";
-  $("fingerprint").textContent = "指纹 " + fp.slice(0, 12) + "…";
+  $("fingerprint").textContent = t("指纹") + " " + fp.slice(0, 12) + "…";
   $("fingerprint").title = fp;
-  const autoBtn = $("autostartBtn");
-  autoBtn.textContent = "自启：" + (data.autostart ? "开" : "关");
-  autoBtn.dataset.enabled = data.autostart ? "1" : "0";
+  updateAutostartSwitch(!!data.autostart);
+  updateNotificationsSwitch(!!data.notifications);
   renderItems(data.sync_items || []);
+  if (langChanged && !$("wizard").hidden) renderWizard();
+}
+
+function updateAutostartSwitch(enabled) {
+  const sw = $("autostartSwitch");
+  if (!sw) return;
+  sw.setAttribute("aria-checked", enabled ? "true" : "false");
+  sw.dataset.enabled = enabled ? "1" : "0";
+}
+
+function updateNotificationsSwitch(enabled) {
+  const sw = $("notificationsSwitch");
+  if (!sw) return;
+  sw.setAttribute("aria-checked", enabled ? "true" : "false");
+  sw.dataset.enabled = enabled ? "1" : "0";
 }
 
 async function loadDashboard() {
@@ -163,7 +387,7 @@ async function loadDashboard() {
     const data = await invoke("dashboard");
     applyDashboard(data);
   } catch (err) {
-    $("deviceName").textContent = "读取设备信息失败";
+    $("deviceName").textContent = t("读取设备信息失败");
     toast(String(err));
   }
 }
@@ -175,7 +399,7 @@ async function toggleItem(item) {
       enabled: !item.enabled,
     });
     applyDashboard(data);
-    toast(item.enabled ? "同步项已暂停" : "同步项已启用");
+    toast(t(item.enabled ? "同步项已暂停" : "同步项已启用"));
   } catch (err) {
     toast(String(err));
   }
@@ -210,14 +434,16 @@ $("confirmOk").addEventListener("click", async () => {
 
 function askRemoveItem(item) {
   openConfirm(
-    "删除同步项",
-    "将从本机移除「" + (item.peer_name || "目标端") + "」的同步项，并清理本地同步状态；不会删除两端目录中的文件。",
-    "删除",
+    t("删除同步项"),
+    t("将从本机和「{name}」同时移除该同步项并清理同步状态；目标端离线时会在其上线后自动移除。不会删除两端目录中的文件。", {
+      name: item.peer_name || t("目标端"),
+    }),
+    t("删除"),
     async () => {
       try {
         const data = await invoke("remove_sync_item", { itemId: item.id });
         applyDashboard(data);
-        toast("同步项已删除");
+        toast(t("同步项已删除"));
       } catch (err) {
         toast(String(err));
       }
@@ -312,7 +538,7 @@ $("wizardBack").addEventListener("click", () => {
 
 function renderWizard() {
   const view = state.view;
-  $("wizardTitle").textContent = WIZARD_TITLES[view] || "添加同步项";
+  $("wizardTitle").textContent = t(WIZARD_TITLES[view] || "添加同步项");
   $("wizardBack").hidden = !["code", "local", "remote", "confirm"].includes(view);
   const body = $("wizardBody");
   const foot = $("wizardFoot");
@@ -328,12 +554,17 @@ function renderWizard() {
     case "confirm": renderConfirm(body, foot); break;
     default: break;
   }
+  body.classList.remove("step-enter");
+  foot.classList.remove("step-enter");
+  void body.offsetWidth;
+  body.classList.add("step-enter");
+  foot.classList.add("step-enter");
 }
 
 /* ---------- 目标端：进入连接模式 ---------- */
 
 function renderTarget(body, foot) {
-  body.append(el("p", "step-desc", "请让另一台电脑选择「添加目标端」，搜索到本机后输入下面的 4 位校验码。"));
+  body.append(el("p", "step-desc", t("请让另一台电脑选择「添加目标端」，搜索到本机后输入下面的 4 位校验码。")));
   body.append(el("div", "big-code", state.targetCode || "----"));
 
   const status = el("div", "target-status");
@@ -342,15 +573,18 @@ function renderTarget(body, foot) {
   status.append(el("span", "", ""));
   body.append(status);
 
-  const hint = el("p", "step-hint", "校验码仅在本次连接模式期间有效，关闭后立即失效。");
+  const hint = el("p", "step-hint", t("校验码仅在本次连接模式期间有效，关闭后立即失效。"));
   body.append(hint);
 
   const info = state.targetInfo;
   if (info) {
-    body.append(el("div", "path-box", "本机：" + info.device_name + "\n端口：" + info.tcp_port));
+    body.append(el("div", "path-box", t("本机：{name}\n端口：{port}", {
+      name: info.device_name,
+      port: info.tcp_port,
+    })));
   }
 
-  foot.append(button("结束连接模式", "btn ghost", () => closeWizard(false)));
+  foot.append(button(t("结束连接模式"), "btn ghost", () => closeWizard(false)));
   updateTargetStatus();
 }
 
@@ -362,12 +596,12 @@ function updateTargetStatus() {
   statusEl.classList.remove("connected");
   if (status && status.created_count > 0) {
     statusEl.classList.add("connected");
-    text.textContent = "已添加 " + status.created_count + " 个同步项，可以结束连接模式";
+    text.textContent = t("同步项已写入，正在返回主界面…");
   } else if (status && status.paired_peer_name) {
     statusEl.classList.add("connected");
-    text.textContent = "已与「" + status.paired_peer_name + "」配对，等待对方完成配置…";
+    text.textContent = t("已与「{name}」配对，等待对方完成配置…", { name: status.paired_peer_name });
   } else {
-    text.textContent = "等待连接端输入校验码…";
+    text.textContent = t("等待连接端输入校验码…");
   }
 }
 
@@ -384,14 +618,13 @@ function startTargetPolling() {
       }
       state.targetStatus = status;
       updateTargetStatus();
-      const body = $("wizardBody");
-      let success = body.querySelector(".success-box");
       if (status.created_count > 0) {
-        if (!success) {
-          success = el("div", "success-box", "");
-          body.append(success);
-        }
-        success.textContent = "同步项已写入目标端，等待连接端完成向导即可。";
+        stopPolling();
+        await invoke("stop_connection_mode").catch(() => {});
+        closeWizard(true);
+        await loadDashboard();
+        toast(t("同步项已添加"));
+        return;
       }
     } catch (err) {
       toast(String(err));
@@ -418,13 +651,13 @@ async function runDiscovery() {
 }
 
 function renderDiscover(body, foot) {
-  body.append(el("p", "step-desc", "确保另一台电脑已选择「进入连接模式」，然后从下面的列表中选择它。"));
+  body.append(el("p", "step-desc", t("确保另一台电脑已选择「进入连接模式」，然后从下面的列表中选择它。")));
 
   if (state.discovering) {
     const row = el("div", "loading-row");
-    row.append(el("span", "spinner"), el("span", "", "正在搜索局域网内的设备…"));
+    row.append(el("span", "spinner"), el("span", "", t("正在搜索局域网内的设备…")));
     body.append(row);
-    foot.append(button("搜索中…", "btn ghost", () => {}));
+    foot.append(button(t("搜索中…"), "btn ghost", () => {}));
     foot.firstChild.disabled = true;
     return;
   }
@@ -434,8 +667,8 @@ function renderDiscover(body, foot) {
   if (!state.peers.length) {
     const empty = el("div", "empty");
     empty.append(
-      el("div", "empty-title", "未找到设备"),
-      el("div", "empty-desc", "请确认两台电脑在同一局域网，且目标端已经进入连接模式。")
+      el("div", "empty-title", t("未找到设备")),
+      el("div", "empty-desc", t("请确认两台电脑在同一局域网，且目标端已经进入连接模式。"))
     );
     body.append(empty);
   } else {
@@ -443,8 +676,8 @@ function renderDiscover(body, foot) {
     for (const peer of state.peers) {
       const card = el("button", "peer-card");
       const main = el("div", "peer-main");
-      main.append(el("div", "peer-name", peer.name || "未命名设备"));
-      main.append(el("div", "peer-sub", peer.host + ":" + peer.port + " · 指纹 " + peer.fingerprint.slice(0, 10) + "…"));
+      main.append(el("div", "peer-name", peer.name || t("未命名设备")));
+      main.append(el("div", "peer-sub", peer.host + ":" + peer.port + " · " + t("指纹 {fp}…", { fp: peer.fingerprint.slice(0, 10) })));
       card.append(main, arrowIcon());
       card.addEventListener("click", () => {
         state.selectedPeer = peer;
@@ -457,7 +690,7 @@ function renderDiscover(body, foot) {
     }
     body.append(list);
   }
-  foot.append(button("重新搜索", "btn primary", () => runDiscovery()));
+  foot.append(button(t("重新搜索"), "btn primary", () => runDiscovery()));
 }
 
 /* ---------- 连接端：校验码 ---------- */
@@ -469,19 +702,23 @@ function renderCode(body, foot) {
     renderWizard();
     return;
   }
-  body.append(el("p", "step-desc", "正在连接「" + peer.name + "」(" + peer.host + ")。请输入目标端屏幕上显示的 4 位校验码。"));
+  body.append(el("p", "step-desc", t("正在连接「{name}」({host})。请输入目标端屏幕上显示的 4 位校验码。", {
+    name: peer.name,
+    host: peer.host,
+  })));
 
-  const input = el("input", "code-input");
-  input.id = "codeInput";
-  input.type = "text";
-  input.inputMode = "numeric";
-  input.maxLength = 4;
-  input.autocomplete = "off";
-  input.placeholder = "0000";
-  input.value = state.code;
-  input.addEventListener("input", () => {
-    state.code = input.value.replace(/\D/g, "").slice(0, 4);
-    input.value = state.code;
+  const boxes = [];
+  const syncBoxState = () => {
+    boxes.forEach((box) => box.classList.toggle("filled", !!box.value));
+  };
+  const pulseBox = (box) => {
+    box.classList.remove("pop");
+    void box.offsetWidth;
+    box.classList.add("pop");
+  };
+  const updateCode = () => {
+    state.code = boxes.map((box) => box.value).join("");
+    syncBoxState();
     const submit = $("codeSubmit");
     if (submit) submit.disabled = state.code.length !== 4 || state.connecting;
     if (state.codeError) {
@@ -489,21 +726,99 @@ function renderCode(body, foot) {
       const err = $("codeError");
       if (err) err.remove();
     }
-  });
-  input.addEventListener("keydown", (event) => {
-    if (event.key === "Enter" && state.code.length === 4 && !state.connecting) connectPeer();
-  });
-  body.append(input);
+  };
+  const setFromDigits = (raw, startIndex) => {
+    const digits = raw.replace(/\D/g, "").slice(0, 4);
+    if (!digits) return;
+    let values = boxes.map((box) => box.value);
+    if (digits.length >= 4) {
+      values = digits.split("");
+    } else {
+      for (let j = 0; j < digits.length && startIndex + j < 4; j += 1) {
+        values[startIndex + j] = digits[j];
+      }
+    }
+    boxes.forEach((box, index) => {
+      box.value = values[index] || "";
+      if (box.value) pulseBox(box);
+    });
+    updateCode();
+    const nextEmpty = boxes.findIndex((box) => !box.value);
+    boxes[nextEmpty >= 0 ? nextEmpty : 3].focus();
+  };
+
+  const wrap = el("div", "code-boxes");
+  for (let index = 0; index < 4; index += 1) {
+    const box = document.createElement("input");
+    box.className = "code-box";
+    box.type = "text";
+    box.inputMode = "numeric";
+    box.maxLength = 1;
+    box.autocomplete = "off";
+    box.value = state.code[index] || "";
+    box.classList.toggle("filled", !!box.value);
+    box.addEventListener("input", () => {
+      const raw = box.value.replace(/\D/g, "");
+      if (!raw) {
+        box.value = "";
+        updateCode();
+        return;
+      }
+      if (raw.length > 1) {
+        setFromDigits(raw, index);
+        return;
+      }
+      box.value = raw;
+      pulseBox(box);
+      updateCode();
+      if (index < 3) boxes[index + 1].focus();
+    });
+    box.addEventListener("keydown", (event) => {
+      if (event.key === "Backspace") {
+        event.preventDefault();
+        if (box.value) {
+          box.value = "";
+          updateCode();
+        } else if (index > 0) {
+          boxes[index - 1].value = "";
+          updateCode();
+          boxes[index - 1].focus();
+        }
+      } else if (event.key === "ArrowLeft" && index > 0) {
+        boxes[index - 1].focus();
+      } else if (event.key === "ArrowRight" && index < 3) {
+        boxes[index + 1].focus();
+      } else if (event.key === "Enter" && state.code.length === 4 && !state.connecting) {
+        connectPeer();
+      }
+    });
+    box.addEventListener("paste", (event) => {
+      event.preventDefault();
+      const text = (event.clipboardData || window.clipboardData).getData("text") || "";
+      setFromDigits(text, index);
+    });
+    box.addEventListener("focus", () => box.select());
+    boxes.push(box);
+    wrap.append(box);
+  }
+  body.append(wrap);
 
   if (state.codeError) {
-    body.append(el("div", "error-box", state.codeError));
+    const err = el("div", "error-box", state.codeError);
+    err.id = "codeError";
+    body.append(err);
   }
 
-  const submit = button(state.connecting ? "连接中…" : "连接", "btn primary", () => connectPeer());
+  const submit = button(state.connecting ? t("连接中…") : t("连接"), "btn primary", () => connectPeer());
   submit.id = "codeSubmit";
   submit.disabled = state.code.length !== 4 || state.connecting;
   foot.append(submit);
-  setTimeout(() => input.focus(), 0);
+  const firstEmpty = boxes.findIndex((box) => !box.value);
+  setTimeout(() => {
+    const target = boxes[firstEmpty >= 0 ? firstEmpty : 0];
+    target.focus();
+    target.select();
+  }, 0);
 }
 
 async function connectPeer() {
@@ -533,7 +848,7 @@ async function connectPeer() {
 /* ---------- 连接端：同步方式 ---------- */
 
 function renderMode(body, foot) {
-  body.append(el("p", "step-desc", "选择两个目录之间的同步方式。"));
+  body.append(el("p", "step-desc", t("选择两个目录之间的同步方式。")));
 
   const grid = el("div", "mode-grid");
   const makeCard = (value, title, desc) => {
@@ -546,13 +861,13 @@ function renderMode(body, foot) {
     return card;
   };
   grid.append(
-    makeCard("two_way", "双向同步", "两边修改都会同步到另一边"),
-    makeCard("mirror", "镜像同步", "按指定方向单向同步")
+    makeCard("two_way", t("双向同步"), t("两边修改都会同步到另一边")),
+    makeCard("mirror", t("镜像同步"), t("按指定方向单向同步"))
   );
   body.append(grid);
 
   if (state.mode === "mirror") {
-    body.append(el("p", "step-hint", "镜像模式下，目标端多出的文件会被删除，请确认方向。"));
+    body.append(el("p", "step-hint", t("镜像模式下，目标端多出的文件会被删除，请确认方向。")));
     const list = el("div", "direction-list");
     const makeDirection = (value, label) => {
       const row = el("button", "direction-row" + (state.direction === value ? " active" : ""));
@@ -564,13 +879,13 @@ function renderMode(body, foot) {
       return row;
     };
     list.append(
-      makeDirection("local_to_remote", "本机 → 目标端（本机为准）"),
-      makeDirection("remote_to_local", "目标端 → 本机（目标端为准）")
+      makeDirection("local_to_remote", t("本机 → 目标端（本机为准）")),
+      makeDirection("remote_to_local", t("目标端 → 本机（目标端为准）"))
     );
     body.append(list);
   }
 
-  foot.append(button("下一步", "btn primary", () => {
+  foot.append(button(t("下一步"), "btn primary", () => {
     state.view = "local";
     renderWizard();
   }));
@@ -579,13 +894,13 @@ function renderMode(body, foot) {
 /* ---------- 连接端：本地目录 ---------- */
 
 function renderLocal(body, foot) {
-  body.append(el("p", "step-desc", "选择本机上要同步或镜像的文件夹。"));
+  body.append(el("p", "step-desc", t("选择本机上要同步或镜像的文件夹。")));
 
-  const pathBox = el("div", "path-box" + (state.localPath ? "" : " placeholder"), state.localPath || "尚未选择目录");
+  const pathBox = el("div", "path-box" + (state.localPath ? "" : " placeholder"), state.localPath || t("尚未选择目录"));
   body.append(pathBox);
 
   const actions = el("div", "path-actions");
-  actions.append(button(state.localPath ? "重新选择文件夹" : "选择文件夹", "btn ghost", async () => {
+  actions.append(button(state.localPath ? t("重新选择文件夹") : t("选择文件夹"), "btn ghost", async () => {
     try {
       const path = await invoke("pick_folder");
       if (path) {
@@ -598,11 +913,11 @@ function renderLocal(body, foot) {
   }));
   body.append(actions);
 
-  foot.append(button("上一步", "btn ghost", () => {
+  foot.append(button(t("上一步"), "btn ghost", () => {
     state.view = "mode";
     renderWizard();
   }));
-  const next = button("下一步", "btn primary", () => {
+  const next = button(t("下一步"), "btn primary", () => {
     state.view = "remote";
     renderWizard();
     loadRemote("");
@@ -635,17 +950,17 @@ function joinRemotePath(base, name) {
 }
 
 function renderRemote(body, foot) {
-  body.append(el("p", "step-desc", "浏览目标端目录，选择要同步的目标文件夹。"));
+  body.append(el("p", "step-desc", t("浏览目标端目录，选择要同步的目标文件夹。")));
 
   if (state.remoteLoading) {
     const row = el("div", "loading-row");
-    row.append(el("span", "spinner"), el("span", "", "正在读取目标端目录…"));
+    row.append(el("span", "spinner"), el("span", "", t("正在读取目标端目录…")));
     body.append(row);
-    foot.append(button("上一步", "btn ghost", () => {
+    foot.append(button(t("上一步"), "btn ghost", () => {
       state.view = "local";
       renderWizard();
     }));
-    const next = button("选择当前目录", "btn primary", () => {});
+    const next = button(t("选择当前目录"), "btn primary", () => {});
     next.disabled = true;
     foot.append(next);
     return;
@@ -654,13 +969,13 @@ function renderRemote(body, foot) {
   if (state.remoteError) {
     body.append(el("div", "error-box", state.remoteError));
     const retry = el("div", "path-actions");
-    retry.append(button("重试", "btn ghost", () => loadRemote(state.remotePath || "")));
+    retry.append(button(t("重试"), "btn ghost", () => loadRemote(state.remotePath || "")));
     body.append(retry);
-    foot.append(button("上一步", "btn ghost", () => {
+    foot.append(button(t("上一步"), "btn ghost", () => {
       state.view = "local";
       renderWizard();
     }));
-    const next = button("选择当前目录", "btn primary", () => {});
+    const next = button(t("选择当前目录"), "btn primary", () => {});
     next.disabled = true;
     foot.append(next);
     return;
@@ -673,13 +988,13 @@ function renderRemote(body, foot) {
 
   const nav = el("div", "path-actions");
   if (listing.parent) {
-    nav.append(button("上一级", "btn ghost", () => loadRemote(listing.parent)));
+    nav.append(button(t("上一级"), "btn ghost", () => loadRemote(listing.parent)));
   }
   body.append(nav);
 
   const list = el("div", "dir-list");
   if (!listing.dirs.length) {
-    list.append(el("p", "step-hint", "此目录下没有子文件夹。"));
+    list.append(el("p", "step-hint", t("此目录下没有子文件夹。")));
   }
   for (const name of listing.dirs) {
     const row = el("button", "dir-row");
@@ -690,14 +1005,14 @@ function renderRemote(body, foot) {
   body.append(list);
 
   if (listing.files.length) {
-    body.append(el("p", "step-hint", "此目录下另有 " + listing.files.length + " 个文件；同步项只选择文件夹。"));
+    body.append(el("p", "step-hint", t("此目录下另有 {n} 个文件；同步项只选择文件夹。", { n: listing.files.length })));
   }
 
-  foot.append(button("上一步", "btn ghost", () => {
+  foot.append(button(t("上一步"), "btn ghost", () => {
     state.view = "local";
     renderWizard();
   }));
-  foot.append(button("选择当前目录", "btn primary", () => {
+  foot.append(button(t("选择当前目录"), "btn primary", () => {
     state.remotePath = listing.path;
     state.createError = "";
     state.view = "confirm";
@@ -708,7 +1023,7 @@ function renderRemote(body, foot) {
 /* ---------- 连接端：确认 ---------- */
 
 function renderConfirm(body, foot) {
-  body.append(el("p", "step-desc", "确认无误后点击完成，两端会同时写入同步项。"));
+  body.append(el("p", "step-desc", t("确认无误后点击完成，两端会同时写入同步项。")));
 
   const summary = el("div", "summary");
   const addRow = (label, value) => {
@@ -716,21 +1031,21 @@ function renderConfirm(body, foot) {
     row.append(el("div", "summary-label", label), el("div", "summary-value", value));
     summary.append(row);
   };
-  addRow("目标端", state.connectedPeer ? state.connectedPeer.name : "未知设备");
-  addRow("同步方式", modeDescription());
-  addRow("本地目录", state.localPath);
-  addRow("目标端目录", state.remotePath);
+  addRow(t("目标端"), state.connectedPeer ? state.connectedPeer.name : t("未知设备"));
+  addRow(t("同步方式"), modeDescription());
+  addRow(t("本地目录"), state.localPath);
+  addRow(t("目标端目录"), state.remotePath);
   body.append(summary);
 
   if (state.createError) {
     body.append(el("div", "error-box", state.createError));
   }
 
-  foot.append(button("上一步", "btn ghost", () => {
+  foot.append(button(t("上一步"), "btn ghost", () => {
     state.view = "remote";
     renderWizard();
   }));
-  const finish = button(state.creating ? "正在写入…" : "完成", "btn primary", () => createItem());
+  const finish = button(state.creating ? t("正在写入…") : t("完成"), "btn primary", () => createItem());
   finish.disabled = state.creating;
   foot.append(finish);
 }
@@ -749,7 +1064,7 @@ async function createItem() {
     });
     closeWizard(true);
     await loadDashboard();
-    toast("同步项已添加");
+    toast(t("同步项已添加"));
   } catch (err) {
     state.creating = false;
     state.createError = String(err);
@@ -760,30 +1075,86 @@ async function createItem() {
 /* ---------- 全局按钮 ---------- */
 
 $("closeBtn").addEventListener("click", () => invoke("hide_flyout"));
-$("openConfig").addEventListener("click", () => {
-  invoke("open_config_dir").catch((err) => toast(String(err)));
-});
 $("openLogs").addEventListener("click", () => {
   invoke("open_logs_dir").catch((err) => toast(String(err)));
 });
 $("syncNow").addEventListener("click", async () => {
   try {
     await invoke("sync_now");
-    toast("已触发同步");
+    toast(t("已触发同步"));
     setTimeout(loadDashboard, 400);
   } catch (err) {
     toast(String(err));
   }
 });
-$("autostartBtn").addEventListener("click", async () => {
-  const enabled = $("autostartBtn").dataset.enabled !== "1";
+
+function openSettings() {
+  const view = $("settingsView");
+  closeLanguageMenu();
+  if (lastDashboard) {
+    updateAutostartSwitch(!!lastDashboard.autostart);
+    updateNotificationsSwitch(!!lastDashboard.notifications);
+  }
+  view.hidden = false;
+  requestAnimationFrame(() => view.classList.add("open"));
+}
+
+function closeSettings() {
+  const view = $("settingsView");
+  closeLanguageMenu();
+  view.classList.remove("open");
+  setTimeout(() => {
+    if (!view.classList.contains("open")) view.hidden = true;
+  }, 230);
+}
+
+$("openSettings").addEventListener("click", openSettings);
+$("settingsBack").addEventListener("click", closeSettings);
+$("autostartSwitch").addEventListener("click", async () => {
+  const sw = $("autostartSwitch");
+  const enabled = sw.dataset.enabled !== "1";
   try {
     const data = await invoke("set_autostart", { enabled });
     applyDashboard(data);
-    toast(enabled ? "已开启开机自启" : "已关闭开机自启");
+    toast(t(enabled ? "已开启开机自启" : "已关闭开机自启"));
   } catch (err) {
     toast(String(err));
   }
+});
+$("notificationsSwitch").addEventListener("click", async () => {
+  const sw = $("notificationsSwitch");
+  const enabled = sw.dataset.enabled !== "1";
+  try {
+    const data = await invoke("set_notifications", { enabled });
+    applyDashboard(data);
+    toast(t(enabled ? "已开启系统通知" : "已关闭系统通知"));
+  } catch (err) {
+    toast(String(err));
+  }
+});
+$("langTrigger").addEventListener("click", (event) => {
+  event.stopPropagation();
+  const menu = $("langMenu");
+  const open = menu.hidden;
+  menu.hidden = !open;
+  $("langTrigger").setAttribute("aria-expanded", open ? "true" : "false");
+});
+$("langMenu").addEventListener("click", async (event) => {
+  const option = event.target.closest(".lang-option");
+  if (!option) return;
+  const language = option.dataset.value;
+  closeLanguageMenu();
+  if (language === currentLang) return;
+  try {
+    const data = await invoke("set_language", { language });
+    applyDashboard(data);
+    toast(t("语言已切换"));
+  } catch (err) {
+    toast(String(err));
+  }
+});
+document.addEventListener("click", (event) => {
+  if (!event.target.closest("#langDropdown")) closeLanguageMenu();
 });
 
 loadDashboard();

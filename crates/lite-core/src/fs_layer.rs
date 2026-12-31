@@ -114,6 +114,48 @@ pub fn scan(root: &Path) -> Result<Vec<FileMeta>> {
     Ok(out)
 }
 
+/// 递归扫描空目录，返回以 `/` 结尾的相对路径；非空目录会由其中的文件隐式创建。
+pub fn scan_empty_dirs(root: &Path) -> Result<Vec<String>> {
+    if !root.is_dir() {
+        return Err(Error::Filesystem(format!(
+            "同步根目录不存在或不是目录: {}",
+            root.display()
+        )));
+    }
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let mut has_content = false;
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let file_type = entry.file_type()?;
+            if file_type.is_symlink() {
+                has_content = true;
+                continue;
+            }
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if file_type.is_dir() {
+                has_content = true;
+                stack.push(entry.path());
+            } else if file_type.is_file() {
+                if is_transient_name(&name) {
+                    continue;
+                }
+                has_content = true;
+            } else {
+                has_content = true;
+            }
+        }
+        if !has_content && dir != root {
+            let rel = relative_path(root, &dir)?;
+            out.push(format!("{rel}/"));
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
 /// 将绝对路径转为 `/` 分隔的相对路径。
 pub fn relative_path(root: &Path, path: &Path) -> Result<String> {
     let rel = path

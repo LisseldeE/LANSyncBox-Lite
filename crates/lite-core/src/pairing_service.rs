@@ -12,6 +12,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::config::{Config, MirrorDirection, PeerConfig, SyncItemConfig, SyncMode};
+use crate::discovery;
 use crate::error::{Error, Result};
 use crate::identity::{self, DeviceIdentity};
 use crate::pairing::PairingSession;
@@ -57,6 +58,7 @@ impl PairingServer {
         let stop = Arc::new(AtomicBool::new(false));
         let created_items = Arc::new(Mutex::new(Vec::new()));
         let paired_peer: Arc<Mutex<Option<PeerConfig>>> = Arc::new(Mutex::new(None));
+        let session_token: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
         let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, pairing_port))?;
         listener.set_nonblocking(true)?;
@@ -100,7 +102,8 @@ impl PairingServer {
                                 err.kind(),
                                 std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                             ) => {}
-                        Err(_) => break,
+                        // Windows 上 UDP 可能收到 ICMP 触发的 ConnectionReset，不能因此让发现线程退出
+                        Err(_) => thread::sleep(Duration::from_millis(50)),
                     }
                 }
             })?;
@@ -112,6 +115,7 @@ impl PairingServer {
         let tcp_session = session.clone();
         let tcp_created = created_items.clone();
         let tcp_peer = paired_peer.clone();
+        let tcp_token = session_token.clone();
         let tcp_stop = stop.clone();
         let tcp_handle = thread::Builder::new()
             .name("lsb-lite-pairing".into())
@@ -132,6 +136,7 @@ impl PairingServer {
                                 &tcp_session,
                                 &tcp_created,
                                 &tcp_peer,
+                                &tcp_token,
                             );
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
@@ -237,14 +242,24 @@ pub fn discover_peers(
         probe: true,
     };
     let bytes = probe.encode()?;
-    let _ = socket.send_to(&bytes, (Ipv4Addr::BROADCAST, discovery_port));
-    let _ = socket.send_to(&bytes, (Ipv4Addr::LOCALHOST, discovery_port));
+    let targets = discovery::probe_targets(discovery_port);
+    let send_probe = |socket: &UdpSocket| {
+        for target in &targets {
+            let _ = socket.send_to(&bytes, target);
+        }
+    };
+    send_probe(&socket);
 
     socket.set_read_timeout(Some(Duration::from_millis(80)))?;
     let deadline = Instant::now() + timeout;
+    let mut last_probe = Instant::now();
     let mut peers: BTreeMap<String, DiscoveredPeer> = BTreeMap::new();
     let mut buf = [0u8; 4096];
     while Instant::now() < deadline {
+        if last_probe.elapsed() >= Duration::from_millis(400) {
+            send_probe(&socket);
+            last_probe = Instant::now();
+        }
         match socket.recv_from(&mut buf) {
             Ok((len, addr)) => {
                 let Ok(packet) = DiscoveryPacket::decode(&buf[..len]) else {
@@ -266,7 +281,9 @@ pub fn discover_peers(
                     err.kind(),
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                 ) => {}
-            Err(_) => break,
+            // Windows 上向无监听地址发包后，recv_from 可能返回 ConnectionReset；
+            // 这是瞬态错误，不能中断接收，否则会漏掉随后到达的目标端应答。
+            Err(_) => thread::sleep(Duration::from_millis(10)),
         }
     }
     Ok(peers.into_values().collect())
@@ -276,6 +293,7 @@ pub fn discover_peers(
 pub struct PairedConnection {
     stream: ClientStream,
     peer: PeerConfig,
+    resume_token: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -337,7 +355,12 @@ impl PairedConnection {
             },
         )?;
         let response = transport::read_frame(&mut stream)?;
-        let WireMessage::PairResponse { ok, message } = response else {
+        let WireMessage::PairResponse {
+            ok,
+            message,
+            session_token,
+        } = response
+        else {
             return Err(Error::Protocol("期望 PairResponse 消息".into()));
         };
         if !ok {
@@ -360,11 +383,84 @@ impl PairedConnection {
                 addr.port()
             },
         };
-        Ok(Self { stream, peer })
+        Ok(Self {
+            stream,
+            peer,
+            resume_token: session_token,
+        })
+    }
+
+    /// 使用配对成功后签发的会话令牌恢复连接（无需再次输入校验码）。
+    pub fn resume(
+        addr: SocketAddr,
+        expected_fingerprint: &str,
+        expected_device_id: &str,
+        resume_token: &str,
+        local: &Config,
+        identity: &DeviceIdentity,
+        timeout: Duration,
+    ) -> Result<Self> {
+        let mut stream = transport::connect(addr, expected_fingerprint, timeout)?;
+        transport::write_frame(
+            &mut stream,
+            &WireMessage::hello_resume(
+                local.device_id.clone(),
+                local.device_name.clone(),
+                identity.fingerprint().to_string(),
+                false,
+                local.listen_port,
+                resume_token,
+            ),
+        )?;
+        let ack = transport::read_frame(&mut stream)?;
+        ack.validate_hello()?;
+        let WireMessage::HelloAck {
+            device_id,
+            name,
+            fingerprint,
+            accepted,
+            listen_port,
+            ..
+        } = ack
+        else {
+            return Err(Error::Protocol("期望 HelloAck 消息".into()));
+        };
+        if !accepted {
+            return Err(Error::Pairing("目标端拒绝恢复连接".into()));
+        }
+        if !identity::constant_time_eq(
+            fingerprint.trim().to_ascii_lowercase().as_bytes(),
+            expected_fingerprint.trim().to_ascii_lowercase().as_bytes(),
+        ) {
+            return Err(Error::Pairing("目标端证书指纹与配对时不一致".into()));
+        }
+        if !device_id.eq_ignore_ascii_case(expected_device_id) {
+            return Err(Error::Pairing("目标端设备身份与配对时不一致".into()));
+        }
+        let peer = PeerConfig {
+            device_id,
+            name,
+            fingerprint: fingerprint.trim().to_ascii_lowercase(),
+            host: addr.ip().to_string(),
+            port: if listen_port > 0 {
+                listen_port
+            } else {
+                addr.port()
+            },
+        };
+        Ok(Self {
+            stream,
+            peer,
+            resume_token: Some(resume_token.to_string()),
+        })
     }
 
     pub fn peer(&self) -> &PeerConfig {
         &self.peer
+    }
+
+    pub fn resume_token(&self) -> Option<&str> {
+        self.resume_token.as_deref()
     }
 
     /// 浏览目标端目录；空路径表示目标端用户目录。
@@ -445,6 +541,7 @@ pub fn config_from_wire(item: &WireSyncItem) -> Result<SyncItemConfig> {
         mode,
         direction,
         enabled: item.enabled,
+        deleted: false,
     };
     config.validate()?;
     Ok(config)
@@ -467,6 +564,7 @@ pub fn mirror_item_for_target(
         mode: initiator_item.mode,
         direction,
         enabled: initiator_item.enabled,
+        deleted: false,
     }
 }
 
@@ -485,6 +583,7 @@ fn handle_connection_full(
     session: &Arc<Mutex<PairingSession>>,
     created_items: &Arc<Mutex<Vec<SyncItemConfig>>>,
     paired_peer: &Arc<Mutex<Option<PeerConfig>>>,
+    session_token: &Arc<Mutex<Option<String>>>,
 ) -> Result<()> {
     let mut stream = transport::accept(tcp, server.identity, Duration::from_secs(3))?;
     let hello = transport::read_frame(&mut stream)?;
@@ -494,6 +593,7 @@ fn handle_connection_full(
         name: peer_name,
         fingerprint: peer_fingerprint,
         listen_port,
+        resume_token,
         ..
     } = hello
     else {
@@ -502,6 +602,41 @@ fn handle_connection_full(
     if peer_device_id.trim().is_empty() {
         return Err(Error::Protocol("Hello 缺少设备 ID".into()));
     }
+
+    let resume_token = resume_token.filter(|token| !token.trim().is_empty());
+    if let Some(token) = &resume_token {
+        let token_ok = session_token
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .map(|stored| identity::constant_time_eq(stored.as_bytes(), token.trim().as_bytes()))
+            .unwrap_or(false);
+        let peer_ok = paired_peer
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .map(|peer| {
+                peer.device_id == peer_device_id
+                    && peer
+                        .fingerprint
+                        .eq_ignore_ascii_case(peer_fingerprint.trim())
+            })
+            .unwrap_or(false);
+        if !token_ok || !peer_ok {
+            let _ = transport::write_frame(
+                &mut stream,
+                &WireMessage::hello_ack(
+                    server.device_id,
+                    server.device_name,
+                    server.identity.fingerprint().to_string(),
+                    false,
+                    server.sync_port,
+                ),
+            );
+            return Ok(());
+        }
+    }
+
     transport::write_frame(
         &mut stream,
         &WireMessage::hello_ack(
@@ -513,40 +648,48 @@ fn handle_connection_full(
         ),
     )?;
 
-    let request = transport::read_frame(&mut stream)?;
-    let WireMessage::PairRequest { code } = request else {
-        return Err(Error::Protocol("期望 PairRequest 消息".into()));
-    };
-    let verified = session
-        .lock()
-        .map_err(|_| Error::Pairing("配对会话锁失败".into()))?
-        .verify(&code);
-    if !verified {
-        let _ = transport::write_frame(
+    if resume_token.is_none() {
+        let request = transport::read_frame(&mut stream)?;
+        let WireMessage::PairRequest { code } = request else {
+            return Err(Error::Protocol("期望 PairRequest 消息".into()));
+        };
+        let verified = session
+            .lock()
+            .map_err(|_| Error::Pairing("配对会话锁失败".into()))?
+            .verify(&code);
+        if !verified {
+            let _ = transport::write_frame(
+                &mut stream,
+                &WireMessage::PairResponse {
+                    ok: false,
+                    message: "校验码无效或已过期".into(),
+                    session_token: None,
+                },
+            );
+            return Ok(());
+        }
+
+        let token = uuid::Uuid::new_v4().to_string();
+        if let Ok(mut slot) = session_token.lock() {
+            *slot = Some(token.clone());
+        }
+        if let Ok(mut slot) = paired_peer.lock() {
+            *slot = Some(PeerConfig {
+                device_id: peer_device_id.clone(),
+                name: peer_name.clone(),
+                fingerprint: peer_fingerprint.trim().to_ascii_lowercase(),
+                host: peer_addr.ip().to_string(),
+                port: listen_port,
+            });
+        }
+        transport::write_frame(
             &mut stream,
             &WireMessage::PairResponse {
-                ok: false,
-                message: "校验码无效或已过期".into(),
+                ok: true,
+                message: String::new(),
+                session_token: Some(token),
             },
-        );
-        return Ok(());
-    }
-    transport::write_frame(
-        &mut stream,
-        &WireMessage::PairResponse {
-            ok: true,
-            message: String::new(),
-        },
-    )?;
-
-    if let Ok(mut slot) = paired_peer.lock() {
-        *slot = Some(PeerConfig {
-            device_id: peer_device_id.clone(),
-            name: peer_name.clone(),
-            fingerprint: peer_fingerprint.trim().to_ascii_lowercase(),
-            host: peer_addr.ip().to_string(),
-            port: listen_port,
-        });
+        )?;
     }
 
     loop {
@@ -704,6 +847,7 @@ mod tests {
             mode: SyncMode::TwoWay,
             direction: None,
             enabled: true,
+            deleted: false,
         };
         conn.create_sync_item(&item).unwrap();
         drop(conn);

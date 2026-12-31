@@ -14,6 +14,13 @@ use crate::fs_layer::{self, FileMeta};
 use crate::reconcile::{reconcile, Action, BaselineMap, EntryMap, SyncEntry};
 use crate::state::{now_unix, FileRecord, FileState, HashState, StateStore};
 
+/// 空目录在状态库/协议中的固定标记哈希。
+pub const DIR_MARKER: &str = "__lsblite_dir__";
+
+pub fn is_dir_path(rel_path: &str) -> bool {
+    rel_path.ends_with('/')
+}
+
 /// 单次扫描入库的结果统计。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScanReport {
@@ -72,11 +79,12 @@ impl SyncEngine {
     /// 从磁盘消失的已记录文件写入墓碑。
     pub fn scan_and_update_state(&mut self) -> Result<ScanReport> {
         let files = fs_layer::scan(&self.root)?;
+        let empty_dirs = fs_layer::scan_empty_dirs(&self.root)?;
         let mut report = ScanReport {
-            seen: files.len(),
+            seen: files.len() + empty_dirs.len(),
             ..Default::default()
         };
-        let mut seen_paths = HashSet::with_capacity(files.len());
+        let mut seen_paths = HashSet::with_capacity(files.len() + empty_dirs.len());
 
         for meta in files {
             seen_paths.insert(meta.rel_path.clone());
@@ -120,6 +128,33 @@ impl SyncEngine {
                     report.skipped_unstable += 1;
                 }
             }
+        }
+
+        for rel_path in empty_dirs {
+            seen_paths.insert(rel_path.clone());
+            let existing = self.state.get(&rel_path)?;
+            if let Some(record) = &existing {
+                if record.state == FileState::Present
+                    && record.hash_state == HashState::Ok
+                    && record.hash == DIR_MARKER
+                {
+                    report.unchanged += 1;
+                    continue;
+                }
+            }
+            let mut record = FileRecord::present(
+                rel_path.clone(),
+                rel_path.clone(),
+                DIR_MARKER.to_string(),
+                0,
+                0.0,
+            );
+            if let Some(old) = &existing {
+                record.synced_hash = old.synced_hash.clone();
+                record.last_synced = old.last_synced;
+            }
+            self.state.upsert_present(&record)?;
+            report.hashed += 1;
         }
 
         for record in self.state.list_present()? {
@@ -301,13 +336,53 @@ impl SyncEngine {
         result
     }
 
-    /// 删除本地文件并清除状态记录（远端删除或镜像清理时使用）。
+    /// 创建目录并记录为已同步的空目录条目。
+    pub fn create_dir_and_mark(&self, rel_path: &str) -> Result<()> {
+        let abs = self.local_path(rel_path)?;
+        fs::create_dir_all(&abs)?;
+        self.mark_dir_synced_now(rel_path)?;
+        Ok(())
+    }
+
+    /// 将空目录条目记录为已同步（写入基线）。
+    pub fn mark_dir_synced_now(&self, rel_path: &str) -> Result<()> {
+        let mut record = FileRecord::present(
+            rel_path.to_string(),
+            rel_path.to_string(),
+            DIR_MARKER.to_string(),
+            0,
+            0.0,
+        );
+        if let Some(old) = self.state.get(rel_path)? {
+            record.synced_hash = old.synced_hash;
+            record.last_synced = old.last_synced;
+        }
+        record.synced_hash = DIR_MARKER.to_string();
+        record.last_synced = Some(now_unix());
+        self.state.upsert_present(&record)?;
+        Ok(())
+    }
+
+    /// 删除本地文件/空目录并清除状态记录（远端删除或镜像清理时使用）。
     pub fn delete_file_and_forget(&self, rel_path: &str) -> Result<()> {
         let abs = self.local_path(rel_path)?;
-        match fs::remove_file(&abs) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err.into()),
+        if is_dir_path(rel_path) {
+            match fs::remove_dir(&abs) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    // 目录已非空时不能删除内容，只清理状态基线，交给后续文件同步处理
+                    if !abs.is_dir() {
+                        return Err(err.into());
+                    }
+                }
+            }
+        } else {
+            match fs::remove_file(&abs) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
         }
         self.state.purge(rel_path)?;
         Ok(())
@@ -386,7 +461,11 @@ mod tests {
         fs::remove_file(root.join("sub").join("b.txt")).unwrap();
         let report = eng.scan_and_update_state().unwrap();
         assert_eq!(report.removed, 1);
-        assert_eq!(eng.local_entries().unwrap().len(), 1);
+        let local = eng.local_entries().unwrap();
+        assert_eq!(local.len(), 2);
+        assert!(local.contains_key("a.txt"));
+        // 子目录清空后作为空目录条目参与同步
+        assert_eq!(local["sub/"].hash, DIR_MARKER);
         assert_eq!(eng.state().list_deleted().unwrap().len(), 1);
     }
 
