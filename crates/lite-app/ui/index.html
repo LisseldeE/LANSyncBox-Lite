@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<!--
+  LANSyncBox Lite 浮窗页面
+  Copyright (c) 2026 Lisselde_E <Lisselde.E@outlook.com>.
+  Licensed under the GNU General Public License v3.0.
+-->
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LANSyncBox Lite</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="app">
+    <header class="topbar" data-tauri-drag-region>
+      <div class="brand" data-tauri-drag-region>
+        <span class="brand-dot"></span>
+        <span>LANSyncBox Lite</span>
+      </div>
+      <button class="icon-btn" id="closeBtn" title="收起" aria-label="收起">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" /></svg>
+      </button>
+    </header>
+
+    <section class="device">
+      <div class="device-name" id="deviceName">正在读取设备信息…</div>
+      <div class="device-row">
+        <div class="device-meta">
+          <span id="listenPort"></span>
+          <span id="fingerprint" title="设备证书指纹"></span>
+        </div>
+        <button class="link-btn" id="autostartBtn" title="开机自启">自启：开</button>
+      </div>
+    </section>
+
+    <div class="list-head">
+      <span class="list-title">同步项</span>
+      <button class="add-btn" id="addBtn">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
+        添加同步项
+      </button>
+    </div>
+
+    <main class="items" id="itemList"></main>
+
+    <footer class="footer">
+      <div class="footer-actions">
+        <button class="link-btn" id="syncNow">立即同步</button>
+        <button class="link-btn" id="openLogs">日志</button>
+        <button class="link-btn" id="openConfig">配置目录</button>
+      </div>
+      <span class="footer-version" id="appVersion">Lite R1.0.0.0</span>
+    </footer>
+  </div>
+
+  <div class="sheet-backdrop" id="sheet" hidden>
+    <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheetTitle">
+      <div class="sheet-head">
+        <span id="sheetTitle">添加同步项</span>
+        <button class="icon-btn small" id="sheetClose" aria-label="关闭">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" /></svg>
+        </button>
+      </div>
+      <p class="sheet-desc">选择这台电脑在配对中的角色：</p>
+      <button class="role-card" id="roleConnect">
+        <span class="role-title">添加目标端</span>
+        <span class="role-desc">这台电脑主动连接另一台设备，并选择要同步的目录。</span>
+      </button>
+      <button class="role-card" id="roleTarget">
+        <span class="role-title">进入连接模式</span>
+        <span class="role-desc">这台电脑等待对方添加，显示 4 位校验码配合完成配对。</span>
+      </button>
+    </div>
+  </div>
+
+  <div class="wizard-backdrop" id="wizard" hidden>
+    <div class="wizard">
+      <header class="wizard-head" data-tauri-drag-region>
+        <button class="icon-btn" id="wizardBack" aria-label="上一步">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 6l-6 6 6 6" /></svg>
+        </button>
+        <span class="wizard-title" id="wizardTitle">添加同步项</span>
+        <button class="icon-btn" id="wizardClose" aria-label="关闭">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" /></svg>
+        </button>
+      </header>
+      <div class="wizard-body" id="wizardBody"></div>
+      <footer class="wizard-foot" id="wizardFoot"></footer>
+    </div>
+  </div>
+
+  <div class="confirm-backdrop" id="confirm" hidden>
+    <div class="confirm-box" role="alertdialog" aria-modal="true" aria-labelledby="confirmTitle">
+      <div class="confirm-title" id="confirmTitle"></div>
+      <div class="confirm-desc" id="confirmDesc"></div>
+      <div class="confirm-actions">
+        <button class="btn ghost" id="confirmCancel">取消</button>
+        <button class="btn danger" id="confirmOk">删除</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast" hidden></div>
+  <script src="app.js"></script>
+</body>
+</html>

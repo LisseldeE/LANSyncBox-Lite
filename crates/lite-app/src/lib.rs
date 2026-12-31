@@ -1,0 +1,765 @@
+// LANSyncBox Lite 托盘应用与 Tauri 命令
+// Copyright (c) 2026 Lisselde_E <Lisselde.E@outlook.com>.
+// Licensed under the GNU General Public License v3.0.
+
+use std::collections::HashSet;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use lite_core::config::{
+    Config, ConfigPaths, MirrorDirection, PeerConfig, SyncItemConfig, SyncMode,
+};
+use lite_core::identity::DeviceIdentity;
+use lite_core::logging::Logger;
+use lite_core::pairing_service::{self, PairedConnection, PairingServer};
+use lite_core::protocol::{DISCOVERY_PORT, PAIRING_PORT};
+use lite_core::sync_service::{SyncScheduler, SyncServer, SyncState, SyncStatusStore};
+use lite_core::APP_VERSION;
+use serde::Serialize;
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri_plugin_autostart::ManagerExt;
+
+struct PairingRuntime {
+    server: PairingServer,
+    saved_ids: HashSet<String>,
+}
+
+struct PendingConnection {
+    conn: PairedConnection,
+    peer: PeerConfig,
+}
+
+struct AppState {
+    paths: ConfigPaths,
+    config: Mutex<Config>,
+    identity: DeviceIdentity,
+    logger: Logger,
+    pairing: Mutex<Option<PairingRuntime>>,
+    pending: Mutex<Option<PendingConnection>>,
+    sync_status: SyncStatusStore,
+    // 仅用于持有后台服务生命周期，避免被提前 drop
+    _sync_server: Mutex<Option<SyncServer>>,
+    sync_scheduler: Mutex<Option<SyncScheduler>>,
+}
+
+#[derive(Debug, Serialize)]
+struct SyncItemView {
+    id: String,
+    peer_id: String,
+    peer_name: String,
+    local_path: String,
+    remote_path: String,
+    mode: String,
+    direction: Option<String>,
+    enabled: bool,
+    status: String,
+    status_code: String,
+    status_message: String,
+}
+
+#[derive(Debug, Serialize)]
+struct Dashboard {
+    version: String,
+    device_id: String,
+    device_name: String,
+    fingerprint: String,
+    listen_port: u16,
+    autostart: bool,
+    sync_items: Vec<SyncItemView>,
+}
+
+#[derive(Debug, Serialize)]
+struct ConnectionModeInfo {
+    code: String,
+    tcp_port: u16,
+    discovery_port: u16,
+    device_id: String,
+    device_name: String,
+    fingerprint: String,
+}
+
+#[derive(Debug, Serialize)]
+struct ConnectionModeStatus {
+    active: bool,
+    code: String,
+    created_count: usize,
+    paired_peer_name: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct DiscoveredPeerView {
+    device_id: String,
+    name: String,
+    host: String,
+    port: u16,
+    fingerprint: String,
+}
+
+#[derive(Debug, Serialize)]
+struct PeerView {
+    device_id: String,
+    name: String,
+    fingerprint: String,
+}
+
+#[derive(Debug, Serialize)]
+struct RemoteListingView {
+    path: String,
+    parent: Option<String>,
+    dirs: Vec<String>,
+    files: Vec<String>,
+}
+
+fn lock_err<T>(_: T) -> String {
+    "内部状态锁失败".into()
+}
+
+fn build_dashboard(state: &AppState) -> Result<Dashboard, String> {
+    let config = state.config.lock().map_err(lock_err)?;
+    let sync_items = config
+        .sync_items
+        .iter()
+        .map(|item| {
+            let item_status = state.sync_status.get(&item.id);
+            let (status, status_code, status_message) = if !item.enabled {
+                ("已停用".to_string(), "disabled".to_string(), String::new())
+            } else {
+                let (label, code) = match item_status.state {
+                    SyncState::Disconnected => ("未连接", "disconnected"),
+                    SyncState::Syncing => ("同步中", "syncing"),
+                    SyncState::Synced => ("已同步", "synced"),
+                    SyncState::Error => ("同步异常", "error"),
+                };
+                (label.to_string(), code.to_string(), item_status.message)
+            };
+            SyncItemView {
+                id: item.id.clone(),
+                peer_id: item.peer_id.clone(),
+                peer_name: config
+                    .peer(&item.peer_id)
+                    .map(|peer| peer.name.clone())
+                    .unwrap_or_default(),
+                local_path: item.local_path.display().to_string(),
+                remote_path: item.remote_path.clone(),
+                mode: match item.mode {
+                    SyncMode::TwoWay => "two_way".into(),
+                    SyncMode::Mirror => "mirror".into(),
+                },
+                direction: item.direction.map(|direction| match direction {
+                    MirrorDirection::LocalToRemote => "local_to_remote".into(),
+                    MirrorDirection::RemoteToLocal => "remote_to_local".into(),
+                }),
+                enabled: item.enabled,
+                status,
+                status_code,
+                status_message,
+            }
+        })
+        .collect();
+    Ok(Dashboard {
+        version: APP_VERSION.to_string(),
+        device_id: config.device_id.clone(),
+        device_name: config.device_name.clone(),
+        fingerprint: state.identity.fingerprint().to_string(),
+        listen_port: config.listen_port,
+        autostart: config.autostart,
+        sync_items,
+    })
+}
+
+#[tauri::command]
+fn dashboard(state: State<'_, AppState>) -> Result<Dashboard, String> {
+    build_dashboard(&state)
+}
+
+#[tauri::command]
+fn hide_flyout(window: tauri::WebviewWindow) {
+    let _ = window.hide();
+}
+
+fn open_folder(path: &std::path::Path) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(path)
+            .spawn()
+            .map_err(|err| err.to_string())?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(path)
+            .spawn()
+            .map_err(|err| err.to_string())?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(path)
+            .spawn()
+            .map_err(|err| err.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn open_config_dir(state: State<'_, AppState>) -> Result<(), String> {
+    open_folder(&state.paths.root)
+}
+
+#[tauri::command]
+fn open_logs_dir(state: State<'_, AppState>) -> Result<(), String> {
+    open_folder(&state.paths.root.join("logs"))
+}
+
+#[tauri::command]
+fn sync_now(state: State<'_, AppState>) -> Result<(), String> {
+    if let Some(scheduler) = state.sync_scheduler.lock().map_err(lock_err)?.as_ref() {
+        scheduler.trigger();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn set_sync_item_enabled(
+    state: State<'_, AppState>,
+    item_id: String,
+    enabled: bool,
+) -> Result<Dashboard, String> {
+    {
+        let mut config = state.config.lock().map_err(lock_err)?;
+        let item = config
+            .sync_items
+            .iter_mut()
+            .find(|item| item.id == item_id)
+            .ok_or_else(|| "同步项不存在".to_string())?;
+        item.enabled = enabled;
+        config
+            .save(&state.paths.config_file)
+            .map_err(|err| format!("保存配置失败: {err}"))?;
+    }
+    if !enabled {
+        state
+            .sync_status
+            .set(&item_id, SyncState::Disconnected, "已停用");
+    }
+    state.logger.info(
+        "ui",
+        format!("同步项 {item_id} {}", if enabled { "启用" } else { "停用" }),
+    );
+    if let Some(scheduler) = state.sync_scheduler.lock().map_err(lock_err)?.as_ref() {
+        scheduler.trigger();
+    }
+    build_dashboard(&state)
+}
+
+#[tauri::command]
+fn remove_sync_item(state: State<'_, AppState>, item_id: String) -> Result<Dashboard, String> {
+    {
+        let mut config = state.config.lock().map_err(lock_err)?;
+        let Some(item) = config.sync_item(&item_id).cloned() else {
+            return Err("同步项不存在".into());
+        };
+        config.remove_sync_item(&item_id);
+        // 没有其他同步项引用同一目标端时，一并清理目标端记录
+        if !config
+            .sync_items
+            .iter()
+            .any(|other| other.peer_id == item.peer_id)
+        {
+            config.remove_peer(&item.peer_id);
+        }
+        config
+            .save(&state.paths.config_file)
+            .map_err(|err| format!("保存配置失败: {err}"))?;
+    }
+    let db = state.paths.state_db(&item_id);
+    let _ = std::fs::remove_file(&db);
+    let _ = std::fs::remove_file(db.with_file_name(format!("{item_id}.db-wal")));
+    let _ = std::fs::remove_file(db.with_file_name(format!("{item_id}.db-shm")));
+    state.sync_status.remove(&item_id);
+    state.logger.info("ui", format!("删除同步项 {item_id}"));
+    if let Some(scheduler) = state.sync_scheduler.lock().map_err(lock_err)?.as_ref() {
+        scheduler.trigger();
+    }
+    build_dashboard(&state)
+}
+
+#[tauri::command]
+fn set_autostart(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<Dashboard, String> {
+    {
+        let mut config = state.config.lock().map_err(lock_err)?;
+        config.autostart = enabled;
+        config
+            .save(&state.paths.config_file)
+            .map_err(|err| format!("保存配置失败: {err}"))?;
+    }
+    if enabled {
+        app.autolaunch()
+            .enable()
+            .map_err(|err| format!("开启开机自启失败: {err}"))?;
+    } else {
+        app.autolaunch()
+            .disable()
+            .map_err(|err| format!("关闭开机自启失败: {err}"))?;
+    }
+    state.logger.info(
+        "ui",
+        format!("开机自启 {}", if enabled { "开启" } else { "关闭" }),
+    );
+    build_dashboard(&state)
+}
+
+#[tauri::command]
+async fn pick_folder() -> Option<String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .pick_folder()
+            .map(|path| path.display().to_string())
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+#[tauri::command]
+fn start_connection_mode(state: State<'_, AppState>) -> Result<ConnectionModeInfo, String> {
+    let config = state.config.lock().map_err(lock_err)?.clone();
+    let mut pairing = state.pairing.lock().map_err(lock_err)?;
+    if let Some(runtime) = pairing.as_ref() {
+        return Ok(ConnectionModeInfo {
+            code: runtime.server.code().to_string(),
+            tcp_port: runtime.server.tcp_port(),
+            discovery_port: runtime.server.discovery_port(),
+            device_id: config.device_id,
+            device_name: config.device_name,
+            fingerprint: state.identity.fingerprint().to_string(),
+        });
+    }
+    let server = PairingServer::start(
+        &state.identity,
+        &config,
+        PAIRING_PORT,
+        DISCOVERY_PORT,
+        Duration::from_secs(300),
+    )
+    .map_err(|err| format!("启动连接模式失败: {err}"))?;
+    let info = ConnectionModeInfo {
+        code: server.code().to_string(),
+        tcp_port: server.tcp_port(),
+        discovery_port: server.discovery_port(),
+        device_id: config.device_id,
+        device_name: config.device_name,
+        fingerprint: state.identity.fingerprint().to_string(),
+    };
+    state
+        .logger
+        .info("pairing", format!("连接模式已开启，校验码 {}", info.code));
+    *pairing = Some(PairingRuntime {
+        server,
+        saved_ids: HashSet::new(),
+    });
+    Ok(info)
+}
+
+fn merge_pairing_results(
+    state: &AppState,
+    items: Vec<SyncItemConfig>,
+    peer: Option<PeerConfig>,
+) -> Result<(), String> {
+    let mut config = state.config.lock().map_err(lock_err)?;
+    let mut changed = false;
+    if let Some(peer) = peer {
+        if config.peer(&peer.device_id) != Some(&peer) {
+            config.upsert_peer(peer);
+            changed = true;
+        }
+    }
+    for item in items {
+        config
+            .upsert_sync_item(item)
+            .map_err(|err| err.to_string())?;
+        changed = true;
+    }
+    if changed {
+        config
+            .save(&state.paths.config_file)
+            .map_err(|err| format!("保存配置失败: {err}"))?;
+    }
+    drop(config);
+    if changed {
+        if let Some(scheduler) = state.sync_scheduler.lock().map_err(lock_err)?.as_ref() {
+            scheduler.trigger();
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn connection_mode_status(state: State<'_, AppState>) -> Result<ConnectionModeStatus, String> {
+    let (new_items, peer, code, created_count, paired_peer_name) = {
+        let mut pairing = state.pairing.lock().map_err(lock_err)?;
+        let Some(runtime) = pairing.as_mut() else {
+            return Ok(ConnectionModeStatus {
+                active: false,
+                code: String::new(),
+                created_count: 0,
+                paired_peer_name: None,
+            });
+        };
+        let all_items = runtime.server.created_items();
+        let mut new_items = Vec::new();
+        for item in all_items {
+            if runtime.saved_ids.insert(item.id.clone()) {
+                new_items.push(item);
+            }
+        }
+        let peer = runtime.server.paired_peer();
+        let paired_peer_name = peer.as_ref().map(|peer| peer.name.clone());
+        (
+            new_items,
+            peer,
+            runtime.server.code().to_string(),
+            runtime.saved_ids.len(),
+            paired_peer_name,
+        )
+    };
+    if !new_items.is_empty() || peer.is_some() {
+        merge_pairing_results(&state, new_items, peer)?;
+    }
+    Ok(ConnectionModeStatus {
+        active: true,
+        code,
+        created_count,
+        paired_peer_name,
+    })
+}
+
+#[tauri::command]
+fn stop_connection_mode(state: State<'_, AppState>) -> Result<(), String> {
+    let runtime = state.pairing.lock().map_err(lock_err)?.take();
+    if let Some(mut runtime) = runtime {
+        let items = runtime.server.created_items();
+        let peer = runtime.server.paired_peer();
+        runtime.server.stop();
+        merge_pairing_results(&state, items, peer)?;
+        state.logger.info("pairing", "连接模式已关闭");
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn discover_peers(state: State<'_, AppState>) -> Result<Vec<DiscoveredPeerView>, String> {
+    let config = state.config.lock().map_err(lock_err)?.clone();
+    let peers =
+        pairing_service::discover_peers(&config, DISCOVERY_PORT, Duration::from_millis(1400))
+            .map_err(|err| format!("搜索设备失败: {err}"))?;
+    Ok(peers
+        .into_iter()
+        .map(|peer| DiscoveredPeerView {
+            device_id: peer.packet.device_id,
+            name: peer.packet.name,
+            host: peer.addr.ip().to_string(),
+            port: peer.addr.port(),
+            fingerprint: peer.packet.fingerprint,
+        })
+        .collect())
+}
+
+#[tauri::command]
+fn connect_peer(
+    state: State<'_, AppState>,
+    device_id: String,
+    host: String,
+    port: u16,
+    fingerprint: String,
+    code: String,
+) -> Result<PeerView, String> {
+    let config = state.config.lock().map_err(lock_err)?.clone();
+    let addr: SocketAddr = format!("{host}:{port}")
+        .parse()
+        .map_err(|_| "目标端地址无效".to_string())?;
+    let conn = PairedConnection::connect(
+        addr,
+        &fingerprint,
+        &code,
+        &config,
+        &state.identity,
+        Duration::from_secs(5),
+    )
+    .map_err(|err| err.to_string())?;
+    if !device_id.is_empty() && conn.peer().device_id != device_id {
+        return Err("目标端设备身份与发现结果不一致".into());
+    }
+    let peer = conn.peer().clone();
+    let view = PeerView {
+        device_id: peer.device_id.clone(),
+        name: peer.name.clone(),
+        fingerprint: peer.fingerprint.clone(),
+    };
+    *state.pending.lock().map_err(lock_err)? = Some(PendingConnection { conn, peer });
+    Ok(view)
+}
+
+#[tauri::command]
+fn cancel_pending(state: State<'_, AppState>) -> Result<(), String> {
+    state.pending.lock().map_err(lock_err)?.take();
+    Ok(())
+}
+
+#[tauri::command]
+fn browse_remote(state: State<'_, AppState>, path: String) -> Result<RemoteListingView, String> {
+    let mut pending = state.pending.lock().map_err(lock_err)?;
+    let Some(pending) = pending.as_mut() else {
+        return Err("尚未连接目标端".into());
+    };
+    let listing = pending
+        .conn
+        .list_dirs(&path)
+        .map_err(|err| format!("读取目标端目录失败: {err}"))?;
+    Ok(RemoteListingView {
+        path: listing.path,
+        parent: listing.parent,
+        dirs: listing.dirs,
+        files: listing.files,
+    })
+}
+
+#[tauri::command]
+fn create_sync_item(
+    state: State<'_, AppState>,
+    local_path: String,
+    remote_path: String,
+    mode: String,
+    direction: Option<String>,
+) -> Result<Dashboard, String> {
+    let mode = SyncMode::parse(&mode).map_err(|err| err.to_string())?;
+    let direction = match mode {
+        SyncMode::TwoWay => None,
+        SyncMode::Mirror => Some(
+            MirrorDirection::parse(
+                direction
+                    .as_deref()
+                    .ok_or_else(|| "镜像模式需要选择同步方向".to_string())?,
+            )
+            .map_err(|err| err.to_string())?,
+        ),
+    };
+    if !PathBuf::from(&local_path).is_dir() {
+        return Err("本地目录不存在或不是文件夹".into());
+    }
+    if remote_path.trim().is_empty() {
+        return Err("尚未选择目标端目录".into());
+    }
+
+    let item = {
+        let mut pending = state.pending.lock().map_err(lock_err)?;
+        let Some(pending) = pending.as_mut() else {
+            return Err("尚未连接目标端".into());
+        };
+        let item = SyncItemConfig {
+            id: uuid::Uuid::new_v4().to_string(),
+            peer_id: pending.peer.device_id.clone(),
+            local_path: PathBuf::from(&local_path),
+            remote_path: remote_path.clone(),
+            mode,
+            direction,
+            enabled: true,
+        };
+        item.validate().map_err(|err| err.to_string())?;
+        pending
+            .conn
+            .create_sync_item(&item)
+            .map_err(|err| format!("写入目标端配置失败: {err}"))?;
+        item
+    };
+    let peer = state
+        .pending
+        .lock()
+        .map_err(lock_err)?
+        .take()
+        .map(|pending| pending.peer)
+        .ok_or_else(|| "连接已关闭".to_string())?;
+    let item_id = item.id.clone();
+    {
+        let mut config = state.config.lock().map_err(lock_err)?;
+        config.upsert_peer(peer);
+        config
+            .upsert_sync_item(item)
+            .map_err(|err| err.to_string())?;
+        config
+            .save(&state.paths.config_file)
+            .map_err(|err| format!("保存配置失败: {err}"))?;
+    }
+    state
+        .logger
+        .info("pairing", format!("已创建同步项 {item_id}"));
+    if let Some(scheduler) = state.sync_scheduler.lock().map_err(lock_err)?.as_ref() {
+        scheduler.trigger();
+    }
+    build_dashboard(&state)
+}
+
+fn show_flyout(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("flyout") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+        return;
+    }
+    let result = WebviewWindowBuilder::new(app, "flyout", WebviewUrl::App("index.html".into()))
+        .title("LANSyncBox Lite")
+        .inner_size(360.0, 560.0)
+        .min_inner_size(340.0, 460.0)
+        .resizable(false)
+        .decorations(false)
+        .skip_taskbar(true)
+        .always_on_top(true)
+        .center()
+        .visible(true)
+        .build();
+    if let Ok(window) = result {
+        let _ = window.set_focus();
+    }
+}
+
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_flyout(app);
+        }))
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            Some(vec!["--hidden"]),
+        ))
+        .invoke_handler(tauri::generate_handler![
+            dashboard,
+            hide_flyout,
+            open_config_dir,
+            open_logs_dir,
+            pick_folder,
+            start_connection_mode,
+            connection_mode_status,
+            stop_connection_mode,
+            discover_peers,
+            connect_peer,
+            cancel_pending,
+            browse_remote,
+            create_sync_item,
+            sync_now,
+            set_sync_item_enabled,
+            remove_sync_item,
+            set_autostart
+        ])
+        .setup(|app| {
+            let paths = ConfigPaths::default_paths();
+            paths.ensure()?;
+            let config = Config::load_or_create(&paths.config_file)?;
+            let identity = DeviceIdentity::load_or_create(&paths.identity_dir)?;
+
+            if config.autostart {
+                let _ = app.autolaunch().enable();
+            }
+
+            let logger = Logger::new(&paths.root.join("logs"));
+            logger.info(
+                "app",
+                format!(
+                    "LANSyncBox Lite {} 启动，设备 {}",
+                    APP_VERSION, config.device_id
+                ),
+            );
+            let sync_status = SyncStatusStore::new();
+            let sync_server = match SyncServer::start(
+                &identity,
+                paths.config_file.clone(),
+                paths.clone(),
+                config.listen_port,
+                sync_status.clone(),
+                logger.clone(),
+            ) {
+                Ok(server) => Some(server),
+                Err(err) => {
+                    logger.error("server", format!("同步服务启动失败: {err}"));
+                    None
+                }
+            };
+            let sync_scheduler = SyncScheduler::start(
+                paths.clone(),
+                identity.clone(),
+                Duration::from_secs(3),
+                sync_status.clone(),
+                logger.clone(),
+            );
+
+            app.manage(AppState {
+                paths,
+                config: Mutex::new(config),
+                identity,
+                logger,
+                pairing: Mutex::new(None),
+                pending: Mutex::new(None),
+                sync_status,
+                _sync_server: Mutex::new(sync_server),
+                sync_scheduler: Mutex::new(Some(sync_scheduler)),
+            });
+
+            let show_item =
+                MenuItem::with_id(app, "show", "打开 LANSyncBox Lite", true, None::<&str>)?;
+            let config_item = MenuItem::with_id(app, "config", "打开配置目录", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show_item, &config_item, &quit_item])?;
+
+            let icon = app
+                .default_window_icon()
+                .cloned()
+                .ok_or_else(|| std::io::Error::other("缺少应用图标"))?;
+
+            TrayIconBuilder::with_id("main")
+                .icon(icon)
+                .tooltip("LANSyncBox Lite")
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id().as_ref() {
+                    "show" => show_flyout(app),
+                    "config" => {
+                        if let Some(state) = app.try_state::<AppState>() {
+                            let _ = open_config_dir(state);
+                        }
+                    }
+                    "quit" => app.exit(0),
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        show_flyout(tray.app_handle());
+                    }
+                })
+                .build(app)?;
+
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if window.label() == "flyout" {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
+        .run(tauri::generate_context!())
+        .expect("运行 LANSyncBox Lite 失败");
+}

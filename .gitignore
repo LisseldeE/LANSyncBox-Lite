@@ -1,0 +1,9 @@
+.idea/
+.vs/
+docs/
+temp/
+msix/
+wiki/
+test/
+target/
+dist/

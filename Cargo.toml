@@ -1,0 +1,9 @@
+[workspace]
+members = ["crates/lite-core", "crates/lite-app"]
+resolver = "2"
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+license = "GPL-3.0-only"
+authors = ["Lisselde_E"]
