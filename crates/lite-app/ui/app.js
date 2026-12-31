@@ -119,6 +119,19 @@ const EN = {
   "已开启系统通知": "System notifications enabled",
   "已关闭系统通知": "System notifications disabled",
   "语言已切换": "Language changed",
+  "关于": "About",
+  "版本": "Version",
+  "轻量局域网文件同步工具": "Lightweight LAN file sync tool",
+  "配对后双向或镜像同步指定目录": "Pair folders for two-way or mirror sync after pairing",
+  "作者": "Author",
+  "开源协议": "License",
+  "问题反馈": "Feedback",
+  "官方网站": "Website",
+  "赞助作者": "Sponsor",
+  "用户协议": "Terms",
+  "隐私政策": "Privacy",
+  "检查更新": "Check for updates",
+  "检查更新功能将在后续版本接入": "Update checks will be added in a future version",
 };
 
 function t(key, vars) {
@@ -357,11 +370,11 @@ function applyDashboard(data) {
   currentLang = nextLang;
   applyStaticLanguage();
   $("appVersion").textContent = data.version || "";
+  $("aboutVersion").textContent = data.version || "";
   $("deviceName").textContent = data.device_name || t("未命名设备");
-  $("listenPort").textContent = t("端口") + " " + data.listen_port;
-  const fp = data.fingerprint || "";
-  $("fingerprint").textContent = t("指纹") + " " + fp.slice(0, 12) + "…";
-  $("fingerprint").title = fp;
+  const metaSep = currentLang === "en-US" ? ": " : "：";
+  $("localIp").textContent = "IP" + metaSep + (data.local_ip || "127.0.0.1");
+  $("listenPort").textContent = t("端口") + metaSep + data.listen_port;
   updateAutostartSwitch(!!data.autostart);
   updateNotificationsSwitch(!!data.notifications);
   renderItems(data.sync_items || []);
@@ -544,6 +557,7 @@ function renderWizard() {
   const foot = $("wizardFoot");
   clear(body);
   clear(foot);
+  foot.classList.toggle("target-foot", view === "target");
   switch (view) {
     case "target": renderTarget(body, foot); break;
     case "discover": renderDiscover(body, foot); break;
@@ -584,7 +598,7 @@ function renderTarget(body, foot) {
     })));
   }
 
-  foot.append(button(t("结束连接模式"), "btn ghost", () => closeWizard(false)));
+  foot.append(button(t("结束连接模式"), "btn ghost target-end-btn", () => closeWizard(false)));
   updateTargetStatus();
 }
 
@@ -1078,14 +1092,29 @@ $("closeBtn").addEventListener("click", () => invoke("hide_flyout"));
 $("openLogs").addEventListener("click", () => {
   invoke("open_logs_dir").catch((err) => toast(String(err)));
 });
-$("syncNow").addEventListener("click", async () => {
-  try {
-    await invoke("sync_now");
-    toast(t("已触发同步"));
-    setTimeout(loadDashboard, 400);
-  } catch (err) {
-    toast(String(err));
-  }
+function openAbout() {
+  const view = $("aboutView");
+  if (lastDashboard) $("aboutVersion").textContent = lastDashboard.version || "";
+  view.hidden = false;
+  requestAnimationFrame(() => view.classList.add("open"));
+}
+
+function closeAbout() {
+  const view = $("aboutView");
+  view.classList.remove("open");
+  setTimeout(() => {
+    if (!view.classList.contains("open")) view.hidden = true;
+  }, 230);
+}
+
+$("openAbout").addEventListener("click", openAbout);
+$("aboutBack").addEventListener("click", closeAbout);
+$("aboutClose").addEventListener("click", closeAbout);
+$("aboutCheckUpdate").addEventListener("click", () => toast(t("检查更新功能将在后续版本接入")));
+document.querySelectorAll(".about-link[data-url]").forEach((link) => {
+  link.addEventListener("click", () => {
+    invoke("open_url", { url: link.dataset.url }).catch((err) => toast(String(err)));
+  });
 });
 
 function openSettings() {

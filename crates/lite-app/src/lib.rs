@@ -12,12 +12,13 @@ use std::time::Duration;
 use lite_core::config::{
     Config, ConfigPaths, MirrorDirection, PeerConfig, SyncItemConfig, SyncMode,
 };
+use lite_core::discovery;
 use lite_core::identity::DeviceIdentity;
 use lite_core::logging::Logger;
 use lite_core::pairing_service::{self, PairedConnection, PairingServer};
 use lite_core::protocol::{DISCOVERY_PORT, PAIRING_PORT};
 use lite_core::sync_service::{SyncScheduler, SyncServer, SyncState, SyncStatusStore};
-use lite_core::{APP_DISPLAY_NAME, APP_VERSION};
+use lite_core::{app_version_serial, APP_DISPLAY_NAME};
 use serde::Serialize;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -74,6 +75,7 @@ struct Dashboard {
     device_id: String,
     device_name: String,
     fingerprint: String,
+    local_ip: String,
     listen_port: u16,
     autostart: bool,
     notifications: bool,
@@ -171,10 +173,11 @@ fn build_dashboard(state: &AppState) -> Result<Dashboard, String> {
         })
         .collect();
     Ok(Dashboard {
-        version: APP_VERSION.to_string(),
+        version: app_version_serial(),
         device_id: config.device_id.clone(),
         device_name: config.device_name.clone(),
         fingerprint: state.identity.fingerprint().to_string(),
+        local_ip: discovery::local_ipv4(),
         listen_port: config.listen_port,
         autostart: config.autostart,
         notifications: config.notifications,
@@ -235,9 +238,32 @@ fn open_logs_dir(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn sync_now(state: State<'_, AppState>) -> Result<(), String> {
-    if let Some(scheduler) = state.sync_scheduler.lock().map_err(lock_err)?.as_ref() {
-        scheduler.trigger();
+fn open_url(url: String) -> Result<(), String> {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err("不支持的链接".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", url.as_str()])
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .map_err(|err| err.to_string())?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&url)
+            .spawn()
+            .map_err(|err| err.to_string())?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&url)
+            .spawn()
+            .map_err(|err| err.to_string())?;
     }
     Ok(())
 }
@@ -797,6 +823,7 @@ pub fn run() {
             hide_flyout,
             open_config_dir,
             open_logs_dir,
+            open_url,
             pick_folder,
             start_connection_mode,
             connection_mode_status,
@@ -806,7 +833,6 @@ pub fn run() {
             cancel_pending,
             browse_remote,
             create_sync_item,
-            sync_now,
             set_sync_item_enabled,
             remove_sync_item,
             set_autostart,
@@ -828,7 +854,8 @@ pub fn run() {
                 "app",
                 format!(
                     "LANSyncBox Lite {} 启动，设备 {}",
-                    APP_VERSION, config.device_id
+                    app_version_serial(),
+                    config.device_id
                 ),
             );
             let sync_status = SyncStatusStore::new();

@@ -34,6 +34,28 @@ pub fn broadcast(socket: &UdpSocket, packet: &DiscoveryPacket, port: u16) -> Res
     Ok(())
 }
 
+/// 获取本机局域网 IPv4 地址（优先非链路本地地址），找不到时回退 127.0.0.1。
+pub fn local_ipv4() -> String {
+    let mut fallback = None;
+    if let Ok(interfaces) = if_addrs::get_if_addrs() {
+        for iface in interfaces {
+            if let if_addrs::IfAddr::V4(v4) = iface.addr {
+                if v4.ip.is_loopback() || v4.ip.is_unspecified() {
+                    continue;
+                }
+                if v4.ip.is_link_local() {
+                    fallback.get_or_insert(v4.ip);
+                    continue;
+                }
+                return v4.ip.to_string();
+            }
+        }
+    }
+    fallback
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "127.0.0.1".to_string())
+}
+
 /// 计算探测目标：受限广播 + 回环 + 每个本机 IPv4 接口的单播地址与子网定向广播。
 ///
 /// Windows 上 255.255.255.255 往往只从默认路由网卡发出，多网卡/桥接/虚拟网卡场景会漏发；

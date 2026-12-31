@@ -28,3 +28,26 @@ pub const APP_DISPLAY_NAME: &str = "LANSyncBox Lite";
 pub const CONFIG_DIR_NAME: &str = ".lansyncboxlite";
 /// 程序版本（展示用，沿用标准版的 R 前缀格式）。
 pub const APP_VERSION: &str = "R1.0.0.0";
+/// 构建保留时间（YYMM，发布时手动填写）。
+pub const APP_SERIAL_DATE: &str = "2612";
+
+/// 当前系统平台字母：Windows → W，Linux → L，macOS → M。
+pub fn app_platform_letter() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "W"
+    } else if cfg!(target_os = "macos") {
+        "M"
+    } else {
+        "L"
+    }
+}
+
+/// 完整展示版本号，例如 `R1.0.0.0.L2612.WH`（L=Lite 前缀，H=固定发布源标识）。
+pub fn app_version_serial() -> String {
+    format!(
+        "{}.L{}.{}H",
+        APP_VERSION,
+        APP_SERIAL_DATE,
+        app_platform_letter()
+    )
+}
