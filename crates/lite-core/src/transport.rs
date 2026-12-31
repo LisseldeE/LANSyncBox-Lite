@@ -140,10 +140,8 @@ pub fn connect(
     let conn = ClientConnection::new(client_config(expected_fingerprint)?, server_name)
         .map_err(|err| Error::Protocol(format!("TLS 客户端初始化失败: {err}")))?;
     let mut stream = StreamOwned::new(conn, tcp);
-    stream
-        .conn
-        .complete_io(&mut stream.sock)
-        .map_err(|err| Error::Protocol(format!("TLS 握手失败: {err}")))?;
+    // 保留 io::Error，便于把对端断开归为离线而不是同步异常
+    stream.conn.complete_io(&mut stream.sock)?;
     stream.sock.set_read_timeout(Some(IDLE_TIMEOUT))?;
     stream.sock.set_write_timeout(Some(IDLE_TIMEOUT))?;
     Ok(stream)

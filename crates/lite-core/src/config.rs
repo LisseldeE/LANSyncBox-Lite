@@ -120,6 +120,9 @@ pub struct Config {
     /// 界面与通知语言：zh-CN 或 en-US。
     #[serde(default = "default_language")]
     pub language: String,
+    /// 全局同步开关：关闭后不参与任何同步（默认开启）。
+    #[serde(default = "default_true")]
+    pub sync_enabled: bool,
     pub peers: Vec<PeerConfig>,
     pub sync_items: Vec<SyncItemConfig>,
 }
@@ -141,6 +144,7 @@ impl Default for Config {
             autostart: true,
             notifications: true,
             language: default_language(),
+            sync_enabled: true,
             peers: Vec::new(),
             sync_items: Vec::new(),
         }
@@ -229,6 +233,7 @@ impl Config {
         out.push_str(&format!("autostart={}\n", self.autostart));
         out.push_str(&format!("notifications={}\n", self.notifications));
         out.push_str(&format!("language={}\n", self.language));
+        out.push_str(&format!("sync_enabled={}\n", self.sync_enabled));
 
         let mut peers: Vec<&PeerConfig> = self.peers.iter().collect();
         peers.sort_by(|a, b| a.device_id.cmp(&b.device_id));
@@ -266,6 +271,7 @@ impl Config {
         let mut autostart = true;
         let mut notifications = true;
         let mut language = default_language();
+        let mut sync_enabled = true;
         let mut peers = Vec::new();
         let mut sync_items = Vec::new();
 
@@ -350,6 +356,7 @@ impl Config {
                     "autostart" => autostart = parse_bool(&value)?,
                     "notifications" => notifications = parse_bool(&value)?,
                     "language" => language = value.trim().to_string(),
+                    "sync_enabled" => sync_enabled = parse_bool(&value)?,
                     _ => {}
                 }
             } else {
@@ -365,6 +372,7 @@ impl Config {
             autostart,
             notifications,
             language,
+            sync_enabled,
             peers,
             sync_items,
         };
@@ -499,7 +507,22 @@ mod tests {
         assert!(config.autostart);
         assert!(config.notifications);
         assert_eq!(config.language, "zh-CN");
+        assert!(config.sync_enabled);
         assert!(!config.device_id.is_empty());
+    }
+
+    #[test]
+    fn sync_enabled_roundtrip_and_legacy_default() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.ini");
+        let mut config = Config::default();
+        config.sync_enabled = false;
+        config.save(&path).unwrap();
+        assert!(!Config::load(&path).unwrap().sync_enabled);
+
+        // 旧配置没有该字段时按开启处理
+        let legacy = Config::parse_ini("[device]\nid=dev\nname=旧设备\n").unwrap();
+        assert!(legacy.sync_enabled);
     }
 
     #[test]

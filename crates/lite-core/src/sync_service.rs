@@ -267,6 +267,12 @@ fn handle_sync_connection(
     status: &SyncStatusStore,
     logger: &Logger,
 ) -> Result<()> {
+    let mut config = Config::load_or_create(config_path)?;
+    if !config.sync_enabled {
+        // 同步开关关闭：保持端口占用但不做任何回应，直接丢弃连接
+        drop(tcp);
+        return Ok(());
+    }
     let mut stream = transport::accept(tcp, identity, Duration::from_secs(5))?;
     let hello = transport::read_frame(&mut stream)?;
     hello.validate_hello()?;
@@ -279,7 +285,6 @@ fn handle_sync_connection(
         return Err(Error::Protocol("期望 Hello 消息".into()));
     };
 
-    let mut config = Config::load_or_create(config_path)?;
     let Some(peer) = config.peer(&peer_device_id) else {
         transport::write_frame(
             &mut stream,
@@ -1358,6 +1363,13 @@ impl SyncScheduler {
                         }
                     };
 
+                    if !config.sync_enabled {
+                        // 同步开关关闭：停止文件监听，跳过全部同步与删除通知
+                        watchers.clear();
+                        wait_for_wake_or_timeout(&stop_thread, &wake_thread, interval);
+                        continue;
+                    }
+
                     // 按当前启用的同步项维护文件监听器
                     let wanted: HashSet<PathBuf> = config
                         .sync_items
@@ -1527,6 +1539,7 @@ fn is_offline_error(err: &Error) -> bool {
                     | std::io::ErrorKind::ConnectionReset
                     | std::io::ErrorKind::ConnectionAborted
                     | std::io::ErrorKind::NotConnected
+                    | std::io::ErrorKind::UnexpectedEof
             ) || matches!(
                 io.raw_os_error(),
                 Some(10051 | 10053 | 10054 | 10060 | 10061 | 10064 | 10065)
@@ -1712,5 +1725,42 @@ mod tests {
         assert!(!b_root.join("extra.txt").exists());
 
         server.stop();
+    }
+
+    #[test]
+    fn server_stays_silent_when_sync_disabled() {
+        let dir = tempdir().unwrap();
+        let identity = DeviceIdentity::generate().unwrap();
+        let paths = ConfigPaths::new(dir.path().join("config"));
+        paths.ensure().unwrap();
+        Config {
+            device_id: "device-b".into(),
+            device_name: "B".into(),
+            listen_port: 0,
+            sync_enabled: false,
+            ..Default::default()
+        }
+        .save(&paths.config_file)
+        .unwrap();
+
+        let server = SyncServer::start(
+            &identity,
+            paths.config_file.clone(),
+            paths.clone(),
+            0,
+            SyncStatusStore::new(),
+            Logger::new(&dir.path().join("logs")),
+        )
+        .unwrap();
+        let port = server.port();
+        // 端口仍被占用，但连接不会被回应
+        assert!(TcpStream::connect(("127.0.0.1", port)).is_ok());
+        let err = transport::connect(
+            SocketAddr::from(([127, 0, 0, 1], port)),
+            &identity.fingerprint().to_string(),
+            Duration::from_millis(800),
+        )
+        .expect_err("关闭同步时服务端不应完成握手");
+        assert!(is_offline_error(&err), "对端不回应应按离线处理: {err}");
     }
 }

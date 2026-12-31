@@ -30,13 +30,21 @@
     </header>
 
     <section class="device">
-      <div class="device-name" id="deviceName" data-i18n="正在读取设备信息…">正在读取设备信息…</div>
-      <div class="device-row">
-        <div class="device-meta">
-          <span id="localIp"></span>
-          <span id="listenPort"></span>
+      <div class="device-info">
+        <div class="device-head">
+          <span class="sync-dot" id="syncDot" aria-hidden="true"></span>
+          <div class="device-name" id="deviceName" data-i18n="正在读取设备信息…">正在读取设备信息…</div>
+        </div>
+        <div class="device-row">
+          <div class="device-meta">
+            <span id="localIp"></span>
+            <span id="listenPort"></span>
+          </div>
         </div>
       </div>
+      <button class="switch" id="syncSwitch" role="switch" aria-checked="true" aria-label="同步开关" data-i18n-aria="同步开关">
+        <span class="switch-thumb"></span>
+      </button>
     </section>
 
     <div class="list-head">

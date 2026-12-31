@@ -47,6 +47,8 @@ const EN = {
   "暂停": "Pause",
   "启用": "Enable",
   "已停用": "Disabled",
+  "已关闭": "Off",
+  "同步开关": "Sync switch",
   "未连接": "Disconnected",
   "同步中": "Syncing",
   "已同步": "Synced",
@@ -57,6 +59,8 @@ const EN = {
   "指纹": "Fingerprint",
   "同步项已暂停": "Sync item paused",
   "同步项已启用": "Sync item enabled",
+  "已开启同步": "Sync enabled",
+  "已关闭同步": "Sync disabled",
   "删除同步项": "Delete sync item",
   "将从本机和「{name}」同时移除该同步项并清理同步状态；目标端离线时会在其上线后自动移除。不会删除两端目录中的文件。": "This removes the sync item from both this computer and “{name}” and clears its sync state. If the target is offline, it will be removed when it comes back online. Files in either folder are not deleted.",
   "同步项已删除": "Sync item deleted",
@@ -226,6 +230,7 @@ const WIZARD_TITLES = {
 };
 
 const STATUS_LABELS = {
+  closed: "已关闭",
   disabled: "已停用",
   disconnected: "未连接",
   syncing: "同步中",
@@ -304,7 +309,7 @@ function updateItemCard(card, item) {
   card.querySelector(".tag-mode").textContent = modeLabel(item);
   const disabledTag = card.querySelector(".tag-disabled");
   disabledTag.textContent = t("已停用");
-  disabledTag.hidden = item.enabled;
+  disabledTag.hidden = item.enabled || item.status_code === "closed";
   card.querySelector(".action-toggle").textContent = item.enabled ? t("暂停") : t("启用");
   card.querySelector(".action-delete").textContent = t("删除");
 }
@@ -390,6 +395,7 @@ function applyDashboard(data) {
   $("listenPort").textContent = t("端口") + metaSep + data.listen_port;
   updateAutostartSwitch(!!data.autostart);
   updateNotificationsSwitch(!!data.notifications);
+  updateSyncSwitch(!!data.sync_enabled);
   renderItems(data.sync_items || []);
   if (langChanged && !$("wizard").hidden) renderWizard();
 }
@@ -406,6 +412,15 @@ function updateNotificationsSwitch(enabled) {
   if (!sw) return;
   sw.setAttribute("aria-checked", enabled ? "true" : "false");
   sw.dataset.enabled = enabled ? "1" : "0";
+}
+
+function updateSyncSwitch(enabled) {
+  const sw = $("syncSwitch");
+  if (!sw) return;
+  sw.setAttribute("aria-checked", enabled ? "true" : "false");
+  sw.dataset.enabled = enabled ? "1" : "0";
+  const dot = $("syncDot");
+  if (dot) dot.classList.toggle("on", enabled);
 }
 
 async function loadDashboard() {
@@ -1393,6 +1408,17 @@ $("notificationsSwitch").addEventListener("click", async () => {
     const data = await invoke("set_notifications", { enabled });
     applyDashboard(data);
     toast(t(enabled ? "已开启系统通知" : "已关闭系统通知"));
+  } catch (err) {
+    toast(String(err));
+  }
+});
+$("syncSwitch").addEventListener("click", async () => {
+  const sw = $("syncSwitch");
+  const enabled = sw.dataset.enabled !== "1";
+  try {
+    const data = await invoke("set_sync_enabled", { enabled });
+    applyDashboard(data);
+    toast(t(enabled ? "已开启同步" : "已关闭同步"));
   } catch (err) {
     toast(String(err));
   }

@@ -102,6 +102,7 @@ struct Dashboard {
     autostart: bool,
     notifications: bool,
     language: String,
+    sync_enabled: bool,
     sync_items: Vec<SyncItemView>,
 }
 
@@ -159,7 +160,9 @@ fn build_dashboard(state: &AppState) -> Result<Dashboard, String> {
         .filter(|item| !item.deleted)
         .map(|item| {
             let item_status = state.sync_status.get(&item.id);
-            let (status, status_code, status_message) = if !item.enabled {
+            let (status, status_code, status_message) = if !config.sync_enabled {
+                ("已关闭".to_string(), "closed".to_string(), String::new())
+            } else if !item.enabled {
                 ("已停用".to_string(), "disabled".to_string(), String::new())
             } else {
                 let (label, code) = match item_status.state {
@@ -204,6 +207,7 @@ fn build_dashboard(state: &AppState) -> Result<Dashboard, String> {
         autostart: config.autostart,
         notifications: config.notifications,
         language: config.language.clone(),
+        sync_enabled: config.sync_enabled,
         sync_items,
     })
 }
@@ -555,6 +559,35 @@ fn set_language(state: State<'_, AppState>, language: String) -> Result<Dashboar
             .map_err(|err| format!("保存配置失败: {err}"))?;
     }
     state.logger.info("ui", format!("切换语言为 {language}"));
+    build_dashboard(&state)
+}
+
+#[tauri::command]
+fn set_sync_enabled(state: State<'_, AppState>, enabled: bool) -> Result<Dashboard, String> {
+    let item_ids: Vec<String> = {
+        let mut config = state.config.lock().map_err(lock_err)?;
+        config.sync_enabled = enabled;
+        config
+            .save(&state.paths.config_file)
+            .map_err(|err| format!("保存配置失败: {err}"))?;
+        config
+            .sync_items
+            .iter()
+            .filter(|item| !item.deleted)
+            .map(|item| item.id.clone())
+            .collect()
+    };
+    // 切换后清空旧的展示状态，开启时由调度器重新计算
+    for item_id in item_ids {
+        state.sync_status.set(&item_id, SyncState::Disconnected, "");
+    }
+    state.logger.info(
+        "ui",
+        format!("同步开关 {}", if enabled { "开启" } else { "关闭" }),
+    );
+    if let Some(scheduler) = state.sync_scheduler.lock().map_err(lock_err)?.as_ref() {
+        scheduler.trigger();
+    }
     build_dashboard(&state)
 }
 
@@ -1008,7 +1041,8 @@ pub fn run() {
             remove_sync_item,
             set_autostart,
             set_notifications,
-            set_language
+            set_language,
+            set_sync_enabled
         ])
         .setup(|app| {
             let paths = ConfigPaths::default_paths();
