@@ -16,8 +16,8 @@ body:
     id: app_version
     attributes:
       label: 应用版本号
-      description: 在"关于"界面查看，形如 R1.0.0.0.L2612.WH
-      placeholder: 例如 R1.0.0.0.L2612.WH
+      description: 在"关于"界面查看，形如 R1.0.0.0.L2701.WH
+      placeholder: 例如 R1.0.0.0.L2701.WH
     validations:
       required: true
 

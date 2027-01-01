@@ -163,13 +163,16 @@ function t(key, vars) {
 function applyStaticLanguage() {
   document.documentElement.lang = currentLang;
   document.querySelectorAll("[data-i18n]").forEach((node) => {
-    node.textContent = t(node.dataset.i18n);
+    const text = t(node.dataset.i18n);
+    if (node.textContent !== text) node.textContent = text;
   });
   document.querySelectorAll("[data-i18n-title]").forEach((node) => {
-    node.title = t(node.dataset.i18nTitle);
+    const title = t(node.dataset.i18nTitle);
+    if (node.title !== title) node.title = title;
   });
   document.querySelectorAll("[data-i18n-aria]").forEach((node) => {
-    node.setAttribute("aria-label", t(node.dataset.i18nAria));
+    const label = t(node.dataset.i18nAria);
+    if (node.getAttribute("aria-label") !== label) node.setAttribute("aria-label", label);
   });
   updateLanguageControl();
   refreshUpdateTexts();
@@ -370,14 +373,24 @@ function renderItems(items) {
   if (empty) empty.remove();
 
   // 只就地更新已有卡片，只有新增同步项才播放进入动画，避免状态变化时整页跳动
+  let prev = null;
   for (const item of items) {
     const card = existing.get(item.id);
     if (card) {
       updateItemCard(card, item);
-      list.append(card);
     } else {
-      list.append(createItemCard(item));
+      const created = createItemCard(item);
+      const anchor = prev ? prev.nextElementSibling : list.firstElementChild;
+      list.insertBefore(created, anchor);
+      prev = created;
+      continue;
     }
+    // 只有卡片顺序与数据不一致时才移动 DOM，避免轮询刷新打断 hover 状态
+    const expected = prev ? prev.nextElementSibling : list.firstElementChild;
+    if (card !== expected) {
+      list.insertBefore(card, expected);
+    }
+    prev = card;
   }
 }
 
