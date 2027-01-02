@@ -8,8 +8,8 @@ use crate::error::{Error, Result};
 
 /// 协议标识：Lite 与标准版彻底隔离，收到标准版握手直接拒绝。
 pub const PROTOCOL_ID: &str = "lansyncbox-lite";
-/// v2：双向同步升级为逻辑文件 ID 模型（ID/墓碑/三码删除/改名/合并）。
-pub const PROTOCOL_VERSION: u16 = 2;
+/// v3：配对流程支持目标端本地选择目录与双端确认。
+pub const PROTOCOL_VERSION: u16 = 3;
 
 /// UDP 发现专用端口，避开标准版 9527/9528-9537。
 pub const DISCOVERY_PORT: u16 = 19528;
@@ -27,7 +27,7 @@ pub struct DiscoveryPacket {
     pub name: String,
     pub tcp_port: u16,
     pub fingerprint: String,
-    /// 是否处于「进入连接模式」、等待被添加的状态。
+    /// 是否处于「创建连接」、等待被加入的状态。
     pub pairing: bool,
     /// true 表示连接端发出的探测请求；false 表示目标端应答/广播。
     #[serde(default)]
@@ -106,6 +106,38 @@ pub enum WireMessage {
         item: WireSyncItem,
     },
     CreateSyncItemResponse {
+        ok: bool,
+        message: String,
+    },
+    /// 加入连接端选择好本地目录与同步方式后，通知目标端开始选择目标目录。
+    PrepareSyncItemRequest {
+        local_path: String,
+        mode: String,
+        direction: Option<String>,
+    },
+    PrepareSyncItemResponse {
+        ok: bool,
+        message: String,
+    },
+    /// 加入连接端轮询目标端选目录进度，以及目标端确认后的最终同步项。
+    PairingStatusRequest,
+    PairingStatusResponse {
+        #[serde(default)]
+        draft_active: bool,
+        #[serde(default)]
+        remote_path: Option<String>,
+        #[serde(default)]
+        completed_item: Option<WireSyncItem>,
+    },
+    /// 加入连接端取消当前选目录流程，让目标端回到校验码界面。
+    ResetPairingRequest,
+    ResetPairingResponse {
+        ok: bool,
+        message: String,
+    },
+    /// 加入连接端取消本次添加配置，通知目标端结束配对并返回主界面。
+    CancelPairingRequest,
+    CancelPairingResponse {
         ok: bool,
         message: String,
     },

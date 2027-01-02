@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,18 +27,33 @@ pub struct DiscoveredPeer {
     pub packet: DiscoveryPacket,
 }
 
-/// 目标端「进入连接模式」时启动的配对服务。
+/// 目标端收到加入连接端的本地目录与同步方式后，等待目标端选择目录的草稿。
+#[derive(Debug, Clone)]
+pub struct PairingDraft {
+    pub initiator_device_id: String,
+    pub initiator_name: String,
+    pub local_path: String,
+    pub mode: SyncMode,
+    pub direction: Option<MirrorDirection>,
+    pub remote_path: Option<String>,
+    pub item_id: String,
+}
+
+/// 目标端「创建连接」时启动的配对服务。
 ///
 /// - UDP：应答连接端的探测；
-/// - TCP + TLS：接受配对连接，校验 4 位码，允许浏览目录、创建同步项；
+/// - TCP + TLS：接受配对连接，校验 4 位码，协调目标端选目录与双端确认；
 /// - 向导关闭时调用 `stop()`，校验码随之失效。
 pub struct PairingServer {
     stop: Arc<AtomicBool>,
     tcp_port: u16,
     discovery_port: u16,
     code: String,
+    device_id: String,
     created_items: Arc<Mutex<Vec<SyncItemConfig>>>,
     paired_peer: Arc<Mutex<Option<PeerConfig>>>,
+    draft: Arc<Mutex<Option<PairingDraft>>>,
+    completed_item: Arc<Mutex<Option<SyncItemConfig>>>,
     handles: Vec<JoinHandle<()>>,
 }
 
@@ -59,6 +75,8 @@ impl PairingServer {
         let created_items = Arc::new(Mutex::new(Vec::new()));
         let paired_peer: Arc<Mutex<Option<PeerConfig>>> = Arc::new(Mutex::new(None));
         let session_token: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let draft: Arc<Mutex<Option<PairingDraft>>> = Arc::new(Mutex::new(None));
+        let completed_item: Arc<Mutex<Option<SyncItemConfig>>> = Arc::new(Mutex::new(None));
 
         let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, pairing_port))?;
         listener.set_nonblocking(true)?;
@@ -116,6 +134,8 @@ impl PairingServer {
         let tcp_created = created_items.clone();
         let tcp_peer = paired_peer.clone();
         let tcp_token = session_token.clone();
+        let tcp_draft = draft.clone();
+        let tcp_completed = completed_item.clone();
         let tcp_stop = stop.clone();
         let tcp_handle = thread::Builder::new()
             .name("lsb-lite-pairing".into())
@@ -137,6 +157,9 @@ impl PairingServer {
                                 &tcp_created,
                                 &tcp_peer,
                                 &tcp_token,
+                                &tcp_draft,
+                                &tcp_completed,
+                                &tcp_stop,
                             );
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
@@ -152,8 +175,11 @@ impl PairingServer {
             tcp_port,
             discovery_port,
             code,
+            device_id: config.device_id.clone(),
             created_items,
             paired_peer,
+            draft,
+            completed_item,
             handles: vec![udp_handle, tcp_handle],
         })
     }
@@ -179,6 +205,89 @@ impl PairingServer {
 
     pub fn paired_peer(&self) -> Option<PeerConfig> {
         self.paired_peer.lock().ok().and_then(|peer| peer.clone())
+    }
+
+    pub fn draft(&self) -> Option<PairingDraft> {
+        self.draft.lock().ok().and_then(|draft| draft.clone())
+    }
+
+    pub fn set_remote_path(&self, path: &str) -> Result<PairingDraft> {
+        let mut guard = self
+            .draft
+            .lock()
+            .map_err(|_| Error::Pairing("配对草稿锁失败".into()))?;
+        let draft = guard
+            .as_mut()
+            .ok_or_else(|| Error::Pairing("尚未收到对方的目录信息".into()))?;
+        if !std::path::Path::new(path).is_dir() {
+            return Err(Error::Filesystem("目录不存在或不是文件夹".into()));
+        }
+        draft.remote_path = Some(path.to_string());
+        if let Ok(mut completed) = self.completed_item.lock() {
+            *completed = None;
+        }
+        Ok(draft.clone())
+    }
+
+    pub fn clear_remote_path(&self) {
+        if let Ok(mut guard) = self.draft.lock() {
+            if let Some(draft) = guard.as_mut() {
+                draft.remote_path = None;
+            }
+        }
+        if let Ok(mut completed) = self.completed_item.lock() {
+            *completed = None;
+        }
+    }
+
+    pub fn clear_draft(&self) {
+        if let Ok(mut guard) = self.draft.lock() {
+            *guard = None;
+        }
+        if let Ok(mut completed) = self.completed_item.lock() {
+            *completed = None;
+        }
+    }
+
+    /// 目标端点击完成后构造两端的同步项，并把加入端视角的同步项留给对方轮询领取。
+    pub fn confirm_from_target(&self) -> Result<SyncItemConfig> {
+        let draft = self
+            .draft
+            .lock()
+            .map_err(|_| Error::Pairing("配对草稿锁失败".into()))?
+            .clone()
+            .ok_or_else(|| Error::Pairing("尚未收到对方的目录信息".into()))?;
+        let remote_path = draft
+            .remote_path
+            .clone()
+            .ok_or_else(|| Error::Pairing("尚未选择目标端目录".into()))?;
+        let initiator_item = SyncItemConfig {
+            id: draft.item_id.clone(),
+            peer_id: self.device_id.clone(),
+            local_path: PathBuf::from(&draft.local_path),
+            remote_path,
+            mode: draft.mode,
+            direction: draft.direction,
+            enabled: true,
+            deleted: false,
+        };
+        initiator_item.validate()?;
+        let target_item = mirror_item_for_target(&initiator_item, &draft.initiator_device_id);
+        if let Ok(mut slot) = self.completed_item.lock() {
+            *slot = Some(initiator_item);
+        }
+        Ok(target_item)
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
+    pub fn has_pending_completion(&self) -> bool {
+        self.completed_item
+            .lock()
+            .map(|slot| slot.is_some())
+            .unwrap_or(false)
     }
 
     pub fn stop(&mut self) {
@@ -225,7 +334,7 @@ fn list_dirs(path: &str) -> Result<DirListing> {
     Ok((base.display().to_string(), parent, dirs, files))
 }
 
-/// 连接端广播探测，收集当前处于连接模式的目标端。
+/// 连接端广播探测，收集当前已创建连接的目标端。
 pub fn discover_peers(
     local: &Config,
     discovery_port: u16,
@@ -513,6 +622,110 @@ impl PairedConnection {
             other => Err(Error::Protocol(format!("未知响应: {other:?}"))),
         }
     }
+
+    /// 通知目标端开始选择同步目录，并带上本机选好的目录与同步方式。
+    pub fn prepare_sync_item(
+        &mut self,
+        local_path: &str,
+        mode: &str,
+        direction: Option<&str>,
+    ) -> Result<()> {
+        transport::write_frame(
+            &mut self.stream,
+            &WireMessage::PrepareSyncItemRequest {
+                local_path: local_path.to_string(),
+                mode: mode.to_string(),
+                direction: direction.map(str::to_string),
+            },
+        )?;
+        match transport::read_frame(&mut self.stream)? {
+            WireMessage::PrepareSyncItemResponse { ok, message } => {
+                if ok {
+                    Ok(())
+                } else {
+                    Err(Error::Pairing(if message.is_empty() {
+                        "目标端无法开始选择目录".into()
+                    } else {
+                        message
+                    }))
+                }
+            }
+            WireMessage::Error { message } => Err(Error::Protocol(message)),
+            other => Err(Error::Protocol(format!("未知响应: {other:?}"))),
+        }
+    }
+
+    /// 轮询目标端是否已经选好目录，或是否已经由目标端确认完成。
+    pub fn pairing_status(&mut self) -> Result<PairingStatus> {
+        transport::write_frame(&mut self.stream, &WireMessage::PairingStatusRequest)?;
+        match transport::read_frame(&mut self.stream)? {
+            WireMessage::PairingStatusResponse {
+                draft_active,
+                remote_path,
+                completed_item,
+            } => {
+                let completed_item = match completed_item {
+                    Some(item) => Some(config_from_wire(&item)?),
+                    None => None,
+                };
+                Ok(PairingStatus {
+                    draft_active,
+                    remote_path,
+                    completed_item,
+                })
+            }
+            WireMessage::Error { message } => Err(Error::Protocol(message)),
+            other => Err(Error::Protocol(format!("未知响应: {other:?}"))),
+        }
+    }
+
+    /// 取消本次目标端选目录流程，让目标端回到校验码界面。
+    pub fn reset_pairing(&mut self) -> Result<()> {
+        transport::write_frame(&mut self.stream, &WireMessage::ResetPairingRequest)?;
+        match transport::read_frame(&mut self.stream)? {
+            WireMessage::ResetPairingResponse { ok, message } => {
+                if ok {
+                    Ok(())
+                } else {
+                    Err(Error::Pairing(if message.is_empty() {
+                        "目标端无法重置配对流程".into()
+                    } else {
+                        message
+                    }))
+                }
+            }
+            WireMessage::Error { message } => Err(Error::Protocol(message)),
+            other => Err(Error::Protocol(format!("未知响应: {other:?}"))),
+        }
+    }
+
+    /// 取消本次添加配置，通知目标端结束配对并返回主界面。
+    pub fn cancel_pairing(&mut self) -> Result<()> {
+        transport::write_frame(&mut self.stream, &WireMessage::CancelPairingRequest)?;
+        match transport::read_frame(&mut self.stream)? {
+            WireMessage::CancelPairingResponse { ok, message } => {
+                if ok {
+                    Ok(())
+                } else {
+                    Err(Error::Pairing(if message.is_empty() {
+                        "目标端无法取消配对流程".into()
+                    } else {
+                        message
+                    }))
+                }
+            }
+            WireMessage::Error { message } => Err(Error::Protocol(message)),
+            other => Err(Error::Protocol(format!("未知响应: {other:?}"))),
+        }
+    }
+}
+
+/// 加入连接端轮询到的目标端选目录状态。
+#[derive(Debug, Clone)]
+pub struct PairingStatus {
+    pub draft_active: bool,
+    pub remote_path: Option<String>,
+    pub completed_item: Option<SyncItemConfig>,
 }
 
 pub fn wire_from_config(item: &SyncItemConfig) -> WireSyncItem {
@@ -575,7 +788,59 @@ struct ServerIdentity<'a> {
     sync_port: u16,
 }
 
-/// 目标端处理配对连接：握手、校验码、目录浏览、创建同步项。
+/// 读取一帧配对消息，支持在服务关闭或长时间空闲时中断，避免 `stop()` 被长连接阻塞。
+fn read_frame_interruptible(
+    stream: &mut transport::ServerStream,
+    stop: &Arc<AtomicBool>,
+) -> Result<Option<WireMessage>> {
+    const IDLE_LIMIT: Duration = Duration::from_secs(120);
+    let deadline = Instant::now() + IDLE_LIMIT;
+    let mut len_buf = [0u8; 4];
+    if !read_exact_interruptible(stream, &mut len_buf, stop, deadline)? {
+        return Ok(None);
+    }
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len > crate::protocol::MAX_FRAME_SIZE {
+        return Err(Error::Protocol("帧长度超过上限".into()));
+    }
+    let mut payload = vec![0u8; len];
+    if !read_exact_interruptible(stream, &mut payload, stop, deadline)? {
+        return Ok(None);
+    }
+    let mut full = Vec::with_capacity(4 + len);
+    full.extend_from_slice(&len_buf);
+    full.extend_from_slice(&payload);
+    let (message, _) = crate::protocol::decode_frame(&full)?;
+    Ok(Some(message))
+}
+
+fn read_exact_interruptible(
+    stream: &mut transport::ServerStream,
+    buf: &mut [u8],
+    stop: &Arc<AtomicBool>,
+    deadline: Instant,
+) -> Result<bool> {
+    let mut read = 0;
+    while read < buf.len() {
+        if stop.load(Ordering::Relaxed) || Instant::now() >= deadline {
+            return Ok(false);
+        }
+        match stream.read(&mut buf[read..]) {
+            Ok(0) => return Err(Error::Protocol("连接已关闭".into())),
+            Ok(n) => read += n,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(err) => return Err(Error::Io(err)),
+        }
+    }
+    Ok(true)
+}
+
+/// 目标端处理配对连接：握手、校验码、接收草稿、提供目标端选目录状态与完成结果。
+#[allow(clippy::too_many_arguments)]
 fn handle_connection_full(
     tcp: TcpStream,
     peer_addr: SocketAddr,
@@ -584,6 +849,9 @@ fn handle_connection_full(
     created_items: &Arc<Mutex<Vec<SyncItemConfig>>>,
     paired_peer: &Arc<Mutex<Option<PeerConfig>>>,
     session_token: &Arc<Mutex<Option<String>>>,
+    draft: &Arc<Mutex<Option<PairingDraft>>>,
+    completed_item: &Arc<Mutex<Option<SyncItemConfig>>>,
+    stop: &Arc<AtomicBool>,
 ) -> Result<()> {
     let mut stream = transport::accept(tcp, server.identity, Duration::from_secs(3))?;
     let hello = transport::read_frame(&mut stream)?;
@@ -692,10 +960,15 @@ fn handle_connection_full(
         )?;
     }
 
+    // 后续循环使用短读超时，以便 stop() 能及时唤醒并结束线程
+    stream
+        .sock
+        .set_read_timeout(Some(Duration::from_millis(250)))?;
+
     loop {
-        let message = match transport::read_frame(&mut stream) {
-            Ok(message) => message,
-            Err(_) => break,
+        let message = match read_frame_interruptible(&mut stream, stop) {
+            Ok(Some(message)) => message,
+            _ => break,
         };
         match message {
             WireMessage::ListDirsRequest { path } => match list_dirs(&path) {
@@ -727,6 +1000,12 @@ fn handle_connection_full(
                         if let Ok(mut items) = created_items.lock() {
                             items.push(target_item);
                         }
+                        if let Ok(mut guard) = draft.lock() {
+                            *guard = None;
+                        }
+                        if let Ok(mut slot) = completed_item.lock() {
+                            *slot = None;
+                        }
                         transport::write_frame(
                             &mut stream,
                             &WireMessage::CreateSyncItemResponse {
@@ -745,6 +1024,126 @@ fn handle_connection_full(
                         )?;
                     }
                 }
+            }
+            WireMessage::PrepareSyncItemRequest {
+                local_path,
+                mode,
+                direction,
+            } => {
+                let parsed = (|| -> Result<PairingDraft> {
+                    let parsed_mode = SyncMode::parse(&mode)?;
+                    let parsed_direction = match parsed_mode {
+                        SyncMode::TwoWay => None,
+                        SyncMode::Mirror => Some(MirrorDirection::parse(
+                            direction
+                                .as_deref()
+                                .ok_or_else(|| Error::Pairing("镜像模式缺少同步方向".into()))?,
+                        )?),
+                    };
+                    if local_path.trim().is_empty() {
+                        return Err(Error::Pairing("对方未选择本地目录".into()));
+                    }
+                    Ok(PairingDraft {
+                        initiator_device_id: peer_device_id.clone(),
+                        initiator_name: peer_name.clone(),
+                        local_path: local_path.clone(),
+                        mode: parsed_mode,
+                        direction: parsed_direction,
+                        remote_path: None,
+                        item_id: uuid::Uuid::new_v4().to_string(),
+                    })
+                })();
+                match parsed {
+                    Ok(new_draft) => {
+                        if let Ok(mut guard) = draft.lock() {
+                            *guard = Some(new_draft);
+                        }
+                        if let Ok(mut slot) = completed_item.lock() {
+                            *slot = None;
+                        }
+                        transport::write_frame(
+                            &mut stream,
+                            &WireMessage::PrepareSyncItemResponse {
+                                ok: true,
+                                message: String::new(),
+                            },
+                        )?;
+                    }
+                    Err(err) => {
+                        transport::write_frame(
+                            &mut stream,
+                            &WireMessage::PrepareSyncItemResponse {
+                                ok: false,
+                                message: err.to_string(),
+                            },
+                        )?;
+                    }
+                }
+            }
+            WireMessage::PairingStatusRequest => {
+                let (draft_active, remote_path) = draft
+                    .lock()
+                    .ok()
+                    .and_then(|guard| {
+                        guard
+                            .as_ref()
+                            .map(|draft| (true, draft.remote_path.clone()))
+                    })
+                    .unwrap_or((false, None));
+                let completed = completed_item.lock().ok().and_then(|slot| slot.clone());
+                let has_completed = completed.is_some();
+                transport::write_frame(
+                    &mut stream,
+                    &WireMessage::PairingStatusResponse {
+                        draft_active,
+                        remote_path,
+                        completed_item: completed.as_ref().map(wire_from_config),
+                    },
+                )?;
+                if has_completed {
+                    // 加入端已领取最终同步项，本次配对服务可以结束
+                    if let Ok(mut guard) = draft.lock() {
+                        *guard = None;
+                    }
+                    if let Ok(mut slot) = completed_item.lock() {
+                        *slot = None;
+                    }
+                    stop.store(true, Ordering::Relaxed);
+                    break;
+                }
+            }
+            WireMessage::ResetPairingRequest => {
+                if let Ok(mut guard) = draft.lock() {
+                    *guard = None;
+                }
+                if let Ok(mut slot) = completed_item.lock() {
+                    *slot = None;
+                }
+                transport::write_frame(
+                    &mut stream,
+                    &WireMessage::ResetPairingResponse {
+                        ok: true,
+                        message: String::new(),
+                    },
+                )?;
+            }
+            WireMessage::CancelPairingRequest => {
+                if let Ok(mut guard) = draft.lock() {
+                    *guard = None;
+                }
+                if let Ok(mut slot) = completed_item.lock() {
+                    *slot = None;
+                }
+                transport::write_frame(
+                    &mut stream,
+                    &WireMessage::CancelPairingResponse {
+                        ok: true,
+                        message: String::new(),
+                    },
+                )?;
+                // 加入端已取消本次添加配置，目标端配对服务结束，前端轮询到 inactive 后回到主界面
+                stop.store(true, Ordering::Relaxed);
+                break;
             }
             _ => {
                 transport::write_frame(
@@ -780,6 +1179,116 @@ mod tests {
             listen_port: 19527,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn target_selects_folder_and_confirm_from_target() {
+        let local_dir = tempdir().unwrap();
+        let target_dir = tempdir().unwrap();
+        let target_id = DeviceIdentity::generate().unwrap();
+        let initiator_id = DeviceIdentity::generate().unwrap();
+        let target = target_config();
+        let initiator = initiator_config();
+        let mut server =
+            PairingServer::start(&target_id, &target, 0, 0, Duration::from_secs(30)).unwrap();
+
+        let mut conn = PairedConnection::connect(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, server.tcp_port())),
+            target_id.fingerprint(),
+            server.code(),
+            &initiator,
+            &initiator_id,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+
+        let local_path = local_dir.path().display().to_string();
+        conn.prepare_sync_item(&local_path, "mirror", Some("local_to_remote"))
+            .unwrap();
+        let draft = server.draft().expect("目标端应收到草稿");
+        assert_eq!(draft.initiator_device_id, "initiator-device");
+        assert_eq!(draft.initiator_name, "连接端");
+        assert_eq!(draft.local_path, local_path);
+        assert_eq!(draft.mode, SyncMode::Mirror);
+        assert_eq!(draft.direction, Some(MirrorDirection::LocalToRemote));
+        assert!(draft.remote_path.is_none());
+
+        let status = conn.pairing_status().unwrap();
+        assert!(status.draft_active);
+        assert!(status.remote_path.is_none());
+        assert!(status.completed_item.is_none());
+
+        let target_path = target_dir.path().display().to_string();
+        server.set_remote_path(&target_path).unwrap();
+        let status = conn.pairing_status().unwrap();
+        assert_eq!(status.remote_path.as_deref(), Some(target_path.as_str()));
+        assert!(status.completed_item.is_none());
+
+        // 加入端取消后目标端草稿清空，重新准备可再次选择目录
+        conn.reset_pairing().unwrap();
+        assert!(server.draft().is_none());
+        conn.prepare_sync_item(&local_path, "mirror", Some("local_to_remote"))
+            .unwrap();
+        server.set_remote_path(&target_path).unwrap();
+
+        let target_item = server.confirm_from_target().unwrap();
+        assert_eq!(target_item.local_path.display().to_string(), target_path);
+        assert_eq!(target_item.remote_path, local_path);
+        assert_eq!(target_item.direction, Some(MirrorDirection::RemoteToLocal));
+        assert_eq!(target_item.peer_id, "initiator-device");
+
+        let status = conn.pairing_status().unwrap();
+        let completed = status.completed_item.expect("加入端应拿到完成结果");
+        assert_eq!(completed.id, target_item.id);
+        assert_eq!(completed.peer_id, "target-device");
+        assert_eq!(completed.local_path.display().to_string(), local_path);
+        assert_eq!(completed.remote_path, target_path);
+        assert_eq!(completed.direction, Some(MirrorDirection::LocalToRemote));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !server.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(server.is_finished());
+        drop(conn);
+        server.stop();
+    }
+
+    #[test]
+    fn initiator_cancel_finishes_target_server() {
+        let local_dir = tempdir().unwrap();
+        let target_dir = tempdir().unwrap();
+        let target_id = DeviceIdentity::generate().unwrap();
+        let initiator_id = DeviceIdentity::generate().unwrap();
+        let target = target_config();
+        let initiator = initiator_config();
+        let mut server =
+            PairingServer::start(&target_id, &target, 0, 0, Duration::from_secs(30)).unwrap();
+
+        let mut conn = PairedConnection::connect(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, server.tcp_port())),
+            target_id.fingerprint(),
+            server.code(),
+            &initiator,
+            &initiator_id,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        conn.prepare_sync_item(&local_dir.path().display().to_string(), "two_way", None)
+            .unwrap();
+        server
+            .set_remote_path(&target_dir.path().display().to_string())
+            .unwrap();
+
+        conn.cancel_pairing().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !server.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(server.is_finished());
+        assert!(server.draft().is_none());
+        drop(conn);
+        server.stop();
     }
 
     #[test]

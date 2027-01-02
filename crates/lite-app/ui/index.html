@@ -67,6 +67,15 @@
     </footer>
   </div>
 
+  <div class="onboarding-backdrop" id="onboarding" hidden>
+    <div class="onboarding">
+      <header class="wizard-head" data-tauri-drag-region>
+        <span class="wizard-title" data-i18n="首次配置">首次配置</span>
+      </header>
+      <div class="onboarding-viewport" id="onboardingViewport"></div>
+    </div>
+  </div>
+
   <div class="sheet-backdrop" id="sheet" hidden>
     <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheetTitle">
       <div class="sheet-head">
@@ -76,13 +85,13 @@
         </button>
       </div>
       <p class="sheet-desc" data-i18n="选择这台电脑在配对中的角色：">选择这台电脑在配对中的角色：</p>
-      <button class="role-card" id="roleConnect">
-        <span class="role-title" data-i18n="添加目标端">添加目标端</span>
-        <span class="role-desc" data-i18n="这台电脑主动连接另一台设备，并选择要同步的目录。">这台电脑主动连接另一台设备，并选择要同步的目录。</span>
-      </button>
       <button class="role-card" id="roleTarget">
-        <span class="role-title" data-i18n="进入连接模式">进入连接模式</span>
-        <span class="role-desc" data-i18n="这台电脑等待对方添加，显示 4 位校验码配合完成配对。">这台电脑等待对方添加，显示 4 位校验码配合完成配对。</span>
+        <span class="role-title" data-i18n="创建连接">创建连接</span>
+        <span class="role-desc" data-i18n="这台电脑显示 4 位校验码，等待另一台设备加入并完成同步配置。">这台电脑显示 4 位校验码，等待另一台设备加入并完成同步配置。</span>
+      </button>
+      <button class="role-card" id="roleConnect">
+        <span class="role-title" data-i18n="加入连接">加入连接</span>
+        <span class="role-desc" data-i18n="这台电脑搜索并加入另一台已创建连接的设备，选择要同步的目录。">这台电脑搜索并加入另一台已创建连接的设备，选择要同步的目录。</span>
       </button>
     </div>
   </div>
@@ -142,10 +151,10 @@
       <div class="settings-section-title spaced" data-i18n="通知">通知</div>
       <div class="settings-row">
         <div class="settings-text">
-          <div class="settings-label" data-i18n="系统通知">系统通知</div>
-          <div class="settings-desc" data-i18n="连接设备并开始同步时发送系统通知">连接设备并开始同步时发送系统通知</div>
+          <div class="settings-label" data-i18n="同步状态">同步状态</div>
+          <div class="settings-desc" data-i18n="同步连接建立与断开时发送系统通知">同步连接建立与断开时发送系统通知</div>
         </div>
-        <button class="switch" id="notificationsSwitch" role="switch" aria-checked="true" aria-label="系统通知" data-i18n-aria="系统通知">
+        <button class="switch" id="notificationsSwitch" role="switch" aria-checked="true" aria-label="同步状态" data-i18n-aria="同步状态">
           <span class="switch-thumb"></span>
         </button>
       </div>

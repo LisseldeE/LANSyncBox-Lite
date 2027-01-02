@@ -51,14 +51,14 @@ Compared with the full edition, Lite drops rooms, delivery, chat, phone access a
 
 ## Core Features
 
-- **Lightweight Background App**: tray resident, launch at startup (enabled by default), no window on startup; the flyout is pre-created and preloaded at startup so the first click shows immediately
+- **Lightweight Background App**: tray resident, launch at startup (enabled by default); a setup wizard opens automatically on first launch (skippable), and later launches stay quiet; the flyout is pre-created and preloaded at startup so the first click shows immediately
 - **Device Pairing**: automatic LAN UDP discovery with a one-time 4-digit verification code; a temporary session token is issued after pairing for on-demand reconnection
 - **Two-way Sync**: reconciliation based on logical file IDs, covering add, modify, delete, rename and empty folders
 - **Mirror Sync**: one-way sync in a chosen direction, using the source side as the source of truth and removing extra files on the target
 - **Real-time + Fallback**: filesystem watcher with 300ms debounce, plus a 3-second periodic scan as fallback
 - **Transient File Protection**: common temp files are filtered out and files are hashed only after they stabilize; received files are written to `.lsblite_*.part` and atomically renamed after SHA-256 verification
 - **Secure Transport**: TLS with self-signed certificates and TOFU fingerprint pinning; the 4-digit code is valid only for the current pairing session and never falls back to plaintext
-- **System Notifications**: sends a "Sync enabled" notification when a sync connection is first established with at least one target; clicking the notification opens the main flyout
+- **System Notifications**: sends "Sync enabled" when a sync connection is established and "Sync paused" when it disconnects; clicking the notification opens the main flyout
 - **Chinese / English**: UI and system notifications switch between Simplified Chinese and English in real time
 - **Online Update**: check for updates inside the About view, read release notes, view download progress with SHA-256 verification, and install silently
 - **Single Instance**: launching again brings up the existing instance instead of creating another background process
@@ -83,10 +83,10 @@ This project is still in development and no installer is available yet; releases
 
 ### Pair and Create a Sync Item
 
-1. On the computer acting as the target, click "Add sync item" → "Connection mode"; a 4-digit verification code appears
-2. On the other computer, click "Add sync item" → "Add target", select the target from the LAN device list and enter the code
+1. On the computer creating the connection, click "Add sync item" → "Create connection"; a 4-digit verification code appears
+2. On the other computer, click "Add sync item" → "Join connection", select the target from the LAN device list and enter the code
 3. Choose a sync mode: two-way sync, or mirror sync with a direction
-4. Choose the local folder and the target folder, then click "Finish"; the sync item is written on both devices and syncing starts
+4. Choose the local folder, then choose the sync/mirror folder on the target device; both devices move to the confirmation view, where clicking "Finish" on either device writes the sync item on both and starts syncing
 
 ### Daily Use
 
