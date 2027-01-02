@@ -321,6 +321,15 @@ function modeDescription() {
   return t("双向");
 }
 
+function formatSpeed(bps) {
+  const value = Number(bps) || 0;
+  if (value <= 0) return "";
+  if (value < 1024) return `${Math.round(value)} B/s`;
+  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB/s`;
+  if (value < 1024 * 1024 * 1024) return `${(value / (1024 * 1024)).toFixed(1)} MB/s`;
+  return `${(value / (1024 * 1024 * 1024)).toFixed(1)} GB/s`;
+}
+
 function updateItemCard(card, item) {
   card._item = item;
   card.dataset.id = item.id;
@@ -331,6 +340,10 @@ function updateItemCard(card, item) {
   const statusText = STATUS_LABELS[item.status_code] ? t(STATUS_LABELS[item.status_code]) : item.status;
   statusEl.textContent = statusText;
   statusEl.title = item.status_message || statusText;
+  const speedEl = card.querySelector(".item-speed");
+  const speedText = item.status_code === "syncing" ? formatSpeed(item.speed_bps) : "";
+  speedEl.hidden = !speedText;
+  speedEl.textContent = speedText;
   card.querySelector(".item-local").textContent = t("本机：") + item.local_path;
   card.querySelector(".item-remote").textContent = t("目标：") + item.remote_path;
   card.querySelector(".tag-mode").textContent = modeLabel(item);
@@ -346,7 +359,11 @@ function createItemCard(item) {
   card.addEventListener("animationend", () => card.classList.remove("new"), { once: true });
 
   const top = el("div", "item-top");
-  top.append(el("div", "item-peer"), el("div", "item-status"));
+  const topRight = el("div", "item-top-right");
+  const speed = el("div", "item-speed");
+  speed.hidden = true;
+  topRight.append(speed, el("div", "item-status"));
+  top.append(el("div", "item-peer"), topRight);
   card.append(top);
 
   const path = el("div", "item-path");

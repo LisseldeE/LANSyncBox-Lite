@@ -303,11 +303,43 @@ impl SyncEngine {
         Ok(entry_from_record(record))
     }
 
+    /// 发送前检查本地文件的大小和修改时间是否仍与同步条目一致，避免把正在写入的半成品传出去。
+    pub fn file_matches_entry(&self, entry: &SyncEntry) -> Result<bool> {
+        let abs = self.local_path(&entry.path)?;
+        let meta = match fs::metadata(&abs) {
+            Ok(meta) => meta,
+            Err(_) => return Ok(false),
+        };
+        if !meta.is_file() {
+            return Ok(false);
+        }
+        let mtime = fs_layer::mtime_secs(&meta);
+        Ok(meta.len() == entry.size && (mtime - entry.mtime).abs() < 1e-6)
+    }
+
     /// 把本地文件原始字节写入流（上传时使用）。
     pub fn copy_file_to_writer<W: Write>(&self, rel_path: &str, writer: &mut W) -> Result<()> {
+        self.copy_file_to_writer_with_progress(rel_path, writer, |_| {})
+    }
+
+    /// 把本地文件原始字节写入流，并按块回调已写字节数（用于统计传输速度）。
+    pub fn copy_file_to_writer_with_progress<W: Write, F: FnMut(u64)>(
+        &self,
+        rel_path: &str,
+        writer: &mut W,
+        mut on_progress: F,
+    ) -> Result<()> {
         let abs = self.local_path(rel_path)?;
         let mut file = File::open(abs)?;
-        std::io::copy(&mut file, writer)?;
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let read = file.read(&mut buf)?;
+            if read == 0 {
+                break;
+            }
+            writer.write_all(&buf[..read])?;
+            on_progress(read as u64);
+        }
         writer.flush()?;
         Ok(())
     }
@@ -340,6 +372,31 @@ impl SyncEngine {
         changed_at: f64,
         reader: &mut R,
     ) -> Result<()> {
+        self.receive_file_from_reader_with_progress(
+            rel_path,
+            id,
+            expected_hash,
+            size,
+            fallback_mtime,
+            changed_at,
+            reader,
+            |_| {},
+        )
+    }
+
+    /// 从流中接收文件，并按块回调已接收字节数（用于统计传输速度）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn receive_file_from_reader_with_progress<R: Read, F: FnMut(u64)>(
+        &self,
+        rel_path: &str,
+        id: &str,
+        expected_hash: &str,
+        size: u64,
+        fallback_mtime: f64,
+        changed_at: f64,
+        reader: &mut R,
+        mut on_progress: F,
+    ) -> Result<()> {
         let abs = self.local_path(rel_path)?;
         let parent = abs
             .parent()
@@ -361,6 +418,7 @@ impl SyncEngine {
                 reader.read_exact(&mut buf[..want])?;
                 out.write_all(&buf[..want])?;
                 remaining -= want as u64;
+                on_progress(want as u64);
             }
             out.flush()?;
             out.sync_all()?;

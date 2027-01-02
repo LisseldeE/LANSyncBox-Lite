@@ -38,6 +38,8 @@ pub struct ItemSyncStatus {
     pub state: SyncState,
     pub message: String,
     pub last_sync: Option<i64>,
+    /// 平滑后的传输速度（字节/秒），仅同步中有效。
+    pub speed_bps: u64,
 }
 
 impl Default for ItemSyncStatus {
@@ -46,6 +48,7 @@ impl Default for ItemSyncStatus {
             state: SyncState::Disconnected,
             message: String::new(),
             last_sync: None,
+            speed_bps: 0,
         }
     }
 }
@@ -54,6 +57,54 @@ impl Default for ItemSyncStatus {
 #[derive(Clone, Default)]
 pub struct SyncStatusStore {
     inner: Arc<Mutex<HashMap<String, ItemSyncStatus>>>,
+}
+
+/// 传输速度统计：按 500ms 窗口采样并做简单平滑，只写入状态表供首页 2 秒轮询读取。
+struct SpeedTracker<'a> {
+    status: &'a SyncStatusStore,
+    item_id: &'a str,
+    window_bytes: u64,
+    window_start: Instant,
+    speed_bps: u64,
+    last_emit: Instant,
+}
+
+impl<'a> SpeedTracker<'a> {
+    fn new(status: &'a SyncStatusStore, item_id: &'a str) -> Self {
+        let now = Instant::now();
+        Self {
+            status,
+            item_id,
+            window_bytes: 0,
+            window_start: now,
+            speed_bps: 0,
+            last_emit: now,
+        }
+    }
+
+    fn add_bytes(&mut self, delta: u64) {
+        self.window_bytes = self.window_bytes.saturating_add(delta);
+        let now = Instant::now();
+        let dt = now.duration_since(self.window_start);
+        if dt >= Duration::from_millis(500) {
+            let instant = self.window_bytes as f64 / dt.as_secs_f64();
+            self.speed_bps = if self.speed_bps == 0 {
+                instant.round() as u64
+            } else {
+                (self.speed_bps as f64 * 0.5 + instant * 0.5).round() as u64
+            };
+            self.window_bytes = 0;
+            self.window_start = now;
+        }
+        if self.speed_bps > 0 && now.duration_since(self.last_emit) >= Duration::from_millis(500) {
+            self.status.set_speed(self.item_id, self.speed_bps);
+            self.last_emit = now;
+        }
+    }
+
+    fn stop(&mut self) {
+        self.status.set_speed(self.item_id, 0);
+    }
 }
 
 impl SyncStatusStore {
@@ -77,12 +128,28 @@ impl SyncStatusStore {
                 state,
                 message: message.into(),
                 last_sync,
+                speed_bps: 0,
             },
         );
     }
 
     pub fn set_syncing(&self, item_id: &str) {
         self.set(item_id, SyncState::Syncing, "");
+    }
+
+    /// 更新传输速度；仅同步中生效，状态切换为其它状态后自动归零。
+    pub fn set_speed(&self, item_id: &str, speed_bps: u64) {
+        let Ok(mut map) = self.inner.lock() else {
+            return;
+        };
+        let Some(status) = map.get_mut(item_id) else {
+            return;
+        };
+        if status.state != SyncState::Syncing {
+            status.speed_bps = 0;
+            return;
+        }
+        status.speed_bps = speed_bps;
     }
 
     pub fn get(&self, item_id: &str) -> ItemSyncStatus {
@@ -357,7 +424,6 @@ fn handle_sync_connection(
                         continue;
                     }
                 };
-                status.set_syncing(&item_id);
                 let result = (|| -> Result<(Vec<WireFileEntry>, Vec<WireTombstone>)> {
                     let mut engine = open_engine(item, paths)?;
                     engine.scan_and_update_state()?;
@@ -465,7 +531,8 @@ fn handle_sync_connection(
                     },
                 )?;
                 status.set_syncing(&item_id);
-                let result = engine.receive_file_from_reader(
+                let mut tracker = SpeedTracker::new(status, &item_id);
+                let result = engine.receive_file_from_reader_with_progress(
                     &path,
                     &id,
                     &hash,
@@ -473,6 +540,7 @@ fn handle_sync_connection(
                     mtime,
                     changed_at,
                     &mut stream,
+                    |delta| tracker.add_bytes(delta),
                 );
                 match result {
                     Ok(()) => {
@@ -572,9 +640,25 @@ fn handle_sync_connection(
                         continue;
                     }
                 };
-                status.set_syncing(&item_id);
                 match engine.transfer_entry(&path) {
                     Ok(entry) => {
+                        if !engine.file_matches_entry(&entry)? {
+                            transport::write_frame(
+                                &mut stream,
+                                &WireMessage::DownloadStart {
+                                    ok: false,
+                                    id: String::new(),
+                                    size: 0,
+                                    hash: String::new(),
+                                    mtime: 0.0,
+                                    changed_at: 0.0,
+                                    message: FILE_BUSY_MESSAGE.to_string(),
+                                },
+                            )?;
+                            status.set(&item.id, SyncState::Synced, "");
+                            continue;
+                        }
+                        status.set_syncing(&item_id);
                         transport::write_frame(
                             &mut stream,
                             &WireMessage::DownloadStart {
@@ -587,7 +671,12 @@ fn handle_sync_connection(
                                 message: String::new(),
                             },
                         )?;
-                        if let Err(err) = engine.copy_file_to_writer(&path, &mut stream) {
+                        let mut tracker = SpeedTracker::new(status, &item_id);
+                        if let Err(err) = engine.copy_file_to_writer_with_progress(
+                            &path,
+                            &mut stream,
+                            |delta| tracker.add_bytes(delta),
+                        ) {
                             status.set(&item.id, SyncState::Error, err.to_string());
                             break;
                         }
@@ -880,10 +969,6 @@ fn sync_item_once_inner(
     }
 
     let mut stream = connect_sync_peer(config, identity, peer)?;
-    // 只有真正建立连接后才进入「同步中」，避免对端离线时在同步中/未连接之间闪烁
-    if let Some(status) = status {
-        status.set_syncing(&item.id);
-    }
 
     transport::write_frame(
         &mut stream,
@@ -929,6 +1014,17 @@ fn sync_item_once_inner(
         .collect();
 
     let actions = engine.plan(item.mode, item.direction, &remote, &remote_tombstones)?;
+    // 只有存在实际同步动作时才进入「同步中」，避免空对账周期导致状态闪烁
+    if let Some(status) = status {
+        if !actions.is_empty() {
+            status.set_syncing(&item.id);
+        }
+    }
+    let mut tracker = if !actions.is_empty() {
+        status.map(|store| SpeedTracker::new(store, &item.id))
+    } else {
+        None
+    };
     let mut outcome = SyncOutcome::default();
     for action in actions {
         match action {
@@ -936,18 +1032,32 @@ fn sync_item_once_inner(
                 if is_dir_path(&entry.path) {
                     create_remote_dir(&mut stream, &item.id, &entry)?;
                     engine.mark_synced_now(&entry.path)?;
-                } else {
-                    upload_entry(&mut engine, &mut stream, &item.id, &entry)?;
+                    outcome.uploaded += 1;
+                } else if upload_entry(&mut engine, &mut stream, &item.id, &entry, &mut |delta| {
+                    if let Some(tracker) = tracker.as_mut() {
+                        tracker.add_bytes(delta);
+                    }
+                })? {
+                    outcome.uploaded += 1;
                 }
-                outcome.uploaded += 1;
             }
             Action::Download { entry } => {
                 if is_dir_path(&entry.path) {
                     engine.create_dir_from_entry(&entry)?;
-                } else {
-                    download_file(&mut engine, &mut stream, &item.id, &entry.path)?;
+                    outcome.downloaded += 1;
+                } else if download_file(
+                    &mut engine,
+                    &mut stream,
+                    &item.id,
+                    &entry.path,
+                    &mut |delta| {
+                        if let Some(tracker) = tracker.as_mut() {
+                            tracker.add_bytes(delta);
+                        }
+                    },
+                )? {
+                    outcome.downloaded += 1;
                 }
-                outcome.downloaded += 1;
             }
             Action::RenameRemote {
                 id,
@@ -1016,6 +1126,9 @@ fn sync_item_once_inner(
                 outcome.conflicts += 1;
             }
         }
+    }
+    if let Some(tracker) = tracker.as_mut() {
+        tracker.stop();
     }
     Ok(outcome)
 }
@@ -1095,12 +1208,20 @@ fn create_remote_dir(
     }
 }
 
-fn upload_entry(
+/// 被动端发现待发送文件正在变化时返回给主动端的内部标记。
+const FILE_BUSY_MESSAGE: &str = "file_busy";
+
+/// 返回 `Ok(true)` 表示已发送完成；`Ok(false)` 表示文件在发送前已变化，跳过本轮。
+fn upload_entry<F: FnMut(u64)>(
     engine: &mut SyncEngine,
     stream: &mut ClientStream,
     item_id: &str,
     entry: &SyncEntry,
-) -> Result<()> {
+    on_progress: &mut F,
+) -> Result<bool> {
+    if !engine.file_matches_entry(entry)? {
+        return Ok(false);
+    }
     transport::write_frame(
         stream,
         &WireMessage::UploadStart {
@@ -1124,11 +1245,11 @@ fn upload_entry(
         }
         other => return Err(Error::Protocol(format!("未知响应: {other:?}"))),
     }
-    engine.copy_file_to_writer(&entry.path, stream)?;
+    engine.copy_file_to_writer_with_progress(&entry.path, stream, on_progress)?;
     match transport::read_frame(stream)? {
         WireMessage::UploadResult { ok: true, .. } => {
             engine.mark_synced_now(&entry.path)?;
-            Ok(())
+            Ok(true)
         }
         WireMessage::UploadResult { ok: false, message } => {
             Err(Error::Protocol(if message.is_empty() {
@@ -1141,12 +1262,14 @@ fn upload_entry(
     }
 }
 
-fn download_file(
+/// 返回 `Ok(true)` 表示已接收完成；`Ok(false)` 表示对端文件正在变化，跳过本轮。
+fn download_file<F: FnMut(u64)>(
     engine: &mut SyncEngine,
     stream: &mut ClientStream,
     item_id: &str,
     path: &str,
-) -> Result<()> {
+    on_progress: &mut F,
+) -> Result<bool> {
     transport::write_frame(
         stream,
         &WireMessage::DownloadRequest {
@@ -1164,7 +1287,7 @@ fn download_file(
             changed_at,
             ..
         } => {
-            let result = engine.receive_file_from_reader(
+            let result = engine.receive_file_from_reader_with_progress(
                 path,
                 &id,
                 &hash,
@@ -1172,18 +1295,24 @@ fn download_file(
                 mtime,
                 changed_at,
                 stream,
+                on_progress,
             );
             let ok = result.is_ok();
             let _ = transport::write_frame(stream, &WireMessage::DownloadAck { ok });
-            result
+            result.map(|_| true)
         }
         WireMessage::DownloadStart {
             ok: false, message, ..
-        } => Err(Error::Protocol(if message.is_empty() {
-            "目标端无法读取文件".into()
-        } else {
-            message
-        })),
+        } => {
+            if message == FILE_BUSY_MESSAGE {
+                return Ok(false);
+            }
+            Err(Error::Protocol(if message.is_empty() {
+                "目标端无法读取文件".into()
+            } else {
+                message
+            }))
+        }
         other => Err(Error::Protocol(format!("未知响应: {other:?}"))),
     }
 }
@@ -1321,9 +1450,17 @@ fn resolve_conflict(
     let conflict_abs = engine.local_path(&conflict_rel)?;
     fs::copy(&abs, &conflict_abs)?;
     let conflict_entry = engine.register_local_file(&conflict_rel)?;
-    upload_entry(engine, stream, item_id, &conflict_entry)?;
-    download_file(engine, stream, item_id, path)?;
+    if !upload_entry(engine, stream, item_id, &conflict_entry, &mut |_| {})? {
+        return Ok(());
+    }
+    let _ = download_file(engine, stream, item_id, path, &mut |_| {})?;
     Ok(())
+}
+
+/// 单个目录的文件监听器及其暂停标记；同步该目录期间暂停监听，避免自身写入触发下一轮同步。
+struct WatchedPath {
+    _watcher: RecommendedWatcher,
+    paused: Arc<AtomicBool>,
 }
 
 /// 后台同步调度器：文件监听 + 周期全量对账兜底。
@@ -1352,7 +1489,7 @@ impl SyncScheduler {
         let handle = thread::Builder::new()
             .name("lsb-lite-sync-scheduler".into())
             .spawn(move || {
-                let mut watchers: HashMap<PathBuf, RecommendedWatcher> = HashMap::new();
+                let mut watchers: HashMap<PathBuf, WatchedPath> = HashMap::new();
                 while !stop_thread.load(Ordering::Relaxed) {
                     let config = match Config::load_or_create(&paths.config_file) {
                         Ok(config) => config,
@@ -1389,9 +1526,14 @@ impl SyncScheduler {
                         if watchers.contains_key(path) || !path.is_dir() {
                             continue;
                         }
+                        let paused = Arc::new(AtomicBool::new(false));
+                        let paused_cb = paused.clone();
                         let wake_cb = wake_thread.clone();
                         let watcher_result = notify::recommended_watcher(
                             move |res: notify::Result<notify::Event>| {
+                                if paused_cb.load(Ordering::Relaxed) {
+                                    return;
+                                }
                                 if let Ok(event) = res {
                                     if !matches!(event.kind, EventKind::Access(_)) {
                                         wake_cb.store(true, Ordering::Relaxed);
@@ -1404,7 +1546,13 @@ impl SyncScheduler {
                                 if watcher.watch(path, RecursiveMode::Recursive).is_ok() {
                                     scheduler_logger
                                         .info("watcher", format!("开始监听 {}", path.display()));
-                                    watchers.insert(path.clone(), watcher);
+                                    watchers.insert(
+                                        path.clone(),
+                                        WatchedPath {
+                                            _watcher: watcher,
+                                            paused,
+                                        },
+                                    );
                                 } else {
                                     scheduler_logger.warn(
                                         "watcher",
@@ -1453,7 +1601,19 @@ impl SyncScheduler {
                             continue;
                         }
                         let previous_state = status.get(&item.id).state;
-                        match sync_item_once_with_status(&config, &paths, &identity, item, &status) {
+                        // 同步该目录期间暂停监听，传输完成后再恢复，避免自身写入触发立即再次同步
+                        let paused = watchers
+                            .get(&item.local_path)
+                            .map(|watched| watched.paused.clone());
+                        if let Some(flag) = &paused {
+                            flag.store(true, Ordering::Relaxed);
+                        }
+                        let sync_result =
+                            sync_item_once_with_status(&config, &paths, &identity, item, &status);
+                        if let Some(flag) = &paused {
+                            flag.store(false, Ordering::Relaxed);
+                        }
+                        match sync_result {
                             Ok(outcome) => {
                                 if outcome.uploaded
                                     + outcome.downloaded

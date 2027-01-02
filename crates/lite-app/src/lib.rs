@@ -89,6 +89,7 @@ struct SyncItemView {
     status: String,
     status_code: String,
     status_message: String,
+    speed_bps: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -181,6 +182,14 @@ fn build_dashboard(state: &AppState) -> Result<Dashboard, String> {
         .filter(|item| !item.deleted)
         .map(|item| {
             let item_status = state.sync_status.get(&item.id);
+            let speed_bps = if config.sync_enabled
+                && item.enabled
+                && item_status.state == SyncState::Syncing
+            {
+                item_status.speed_bps
+            } else {
+                0
+            };
             let (status, status_code, status_message) = if !config.sync_enabled {
                 ("已关闭".to_string(), "closed".to_string(), String::new())
             } else if !item.enabled {
@@ -215,6 +224,7 @@ fn build_dashboard(state: &AppState) -> Result<Dashboard, String> {
                 status,
                 status_code,
                 status_message,
+                speed_bps,
             }
         })
         .collect();
@@ -1218,11 +1228,20 @@ fn ensure_flyout_window(app: &AppHandle, show: bool) -> Option<tauri::WebviewWin
     }
 }
 
+#[cfg(windows)]
+const WINDOWS_APP_ID: &str = "com.lisselde.lansyncboxlite";
+
 /// 清理本应用在 Windows 通知中心里的历史记录，避免同步状态通知长期留存。
 #[cfg(windows)]
-fn clear_windows_notification_history() {
+fn clear_windows_notification_history(logger: &Logger) {
+    use windows::core::HSTRING;
     use windows::UI::Notifications::ToastNotificationManager;
-    let _ = ToastNotificationManager::History().and_then(|history| history.Clear());
+    // 未打包桌面应用没有包标识，Clear() 会返回 0x80070490；必须按 AUMID 调用 ClearWithId
+    let app_id = HSTRING::from(WINDOWS_APP_ID);
+    match ToastNotificationManager::History().and_then(|history| history.ClearWithId(&app_id)) {
+        Ok(()) => logger.info("notify", "已清理 Windows 通知历史"),
+        Err(err) => logger.warn("notify", format!("清理 Windows 通知历史失败: {err}")),
+    }
 }
 
 /// 为便携版/未安装场景注册 Windows 通知应用标识，确保通知显示应用名称和图标。
@@ -1230,9 +1249,17 @@ fn clear_windows_notification_history() {
 fn ensure_windows_notification_identity(paths: &ConfigPaths, logger: &Logger) {
     use std::os::windows::process::CommandExt;
     use std::process::Command;
+    use windows::core::HSTRING;
+    use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const APP_ID: &str = "com.lisselde.lansyncboxlite";
+    const APP_ID: &str = WINDOWS_APP_ID;
+
+    // 让当前进程与 Toast 使用同一个 AUMID，通知历史清理才能定位到本应用
+    let app_id = HSTRING::from(APP_ID);
+    if let Err(err) = unsafe { SetCurrentProcessExplicitAppUserModelID(&app_id) } {
+        logger.warn("notify", format!("设置进程通知标识失败: {err}"));
+    }
 
     let icon_path = paths.root.join("icon.png");
     if !icon_path.exists() {
@@ -1359,7 +1386,11 @@ pub fn run() {
             let notify_logger = logger.clone();
             let notify_status = sync_status.clone();
             #[cfg(windows)]
-            ensure_windows_notification_identity(&notify_paths, &notify_logger);
+            {
+                ensure_windows_notification_identity(&notify_paths, &notify_logger);
+                // 启动时清掉上次异常退出可能残留的通知历史
+                clear_windows_notification_history(&notify_logger);
+            }
             app.manage(AppState {
                 paths,
                 config: Mutex::new(config),
@@ -1432,11 +1463,12 @@ pub fn run() {
                                 #[cfg(windows)]
                                 {
                                     // 等横幅展示结束后清掉通知中心历史，避免状态通知堆积
+                                    let clear_logger = notify_logger.clone();
                                     let _ = thread::Builder::new()
                                         .name("lsb-lite-notify-clear".into())
-                                        .spawn(|| {
+                                        .spawn(move || {
                                             thread::sleep(Duration::from_secs(6));
-                                            clear_windows_notification_history();
+                                            clear_windows_notification_history(&clear_logger);
                                         });
                                 }
                             }
